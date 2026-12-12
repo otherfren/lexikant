@@ -1,0 +1,208 @@
+package io.github.otherfren.lexikant;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.error.YAMLException;
+
+public final class Ontology {
+
+    public static final class Invalid extends RuntimeException {
+        public Invalid(String message) {
+            super(message);
+        }
+    }
+
+    public record Type(String name, String folder, Set<String> properties) {}
+
+    public record Predicate(String name, Set<String> from, Set<String> to, boolean sameType,
+                            boolean symmetric, boolean transitive, boolean navigation, boolean locator) {}
+
+    record Required(String key, Set<String> except) {}
+
+    private static final Set<String> LINK_KEYS = Set.of("path", "title", "alias", "stem");
+
+    private final Map<String, Type> types;
+    private final Map<String, Predicate> predicates;
+    private final Map<String, List<String>> enums;
+    private final List<Required> required;
+    private final Set<String> properties;
+    private final String plainLink;
+    private final List<String> linkKeys;
+
+    private Ontology(Map<String, Type> types, Map<String, Predicate> predicates, Map<String, List<String>> enums,
+                     List<Required> required, Set<String> properties, String plainLink, List<String> linkKeys) {
+        this.types = types;
+        this.predicates = predicates;
+        this.enums = enums;
+        this.required = required;
+        this.properties = properties;
+        this.plainLink = plainLink;
+        this.linkKeys = linkKeys;
+    }
+
+    public static Ontology load(Path file) {
+        String text;
+        try {
+            text = Files.readString(file, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new Invalid("cannot read ontology " + file + ": " + e.getMessage());
+        }
+        return parse(text);
+    }
+
+    public static Ontology parse(String text) {
+        Object root;
+        try {
+            root = new Yaml(new SafeConstructor(new LoaderOptions())).load(text);
+        } catch (YAMLException e) {
+            throw new Invalid("ontology is not valid YAML: " + e.getMessage().lines().findFirst().orElse(""));
+        }
+        Map<String, Object> m = map(root, "ontology");
+        if (!"1".equals(String.valueOf(m.get("version")))) {
+            throw new Invalid("ontology version must be 1, got " + m.get("version"));
+        }
+        if (!(m.get("types") instanceof Map<?, ?> t) || t.isEmpty()) {
+            throw new Invalid("ontology declares no types");
+        }
+
+        Map<String, Type> types = new LinkedHashMap<>();
+        map(m.get("types"), "types").forEach((name, v) -> {
+            Map<String, Object> d = v == null ? Map.of() : map(v, "type " + name);
+            types.put(name, new Type(name, d.get("folder") == null ? "" : String.valueOf(d.get("folder")),
+                    strings(d.get("properties"), "type " + name + " properties")));
+        });
+
+        Map<String, Predicate> predicates = new LinkedHashMap<>();
+        if (m.get("predicates") != null) {
+            map(m.get("predicates"), "predicates").forEach((name, v) -> {
+                Map<String, Object> d = v == null ? Map.of() : map(v, "predicate " + name);
+                Set<String> from = strings(d.get("from"), "predicate " + name + " from");
+                Set<String> to = strings(d.get("to"), "predicate " + name + " to");
+                for (String t2 : union(from, to)) {
+                    if (!types.containsKey(t2)) {
+                        throw new Invalid("predicate " + name + " names undeclared type " + t2);
+                    }
+                }
+                predicates.put(name, new Predicate(name, from, to, flag(d, "same_type"), flag(d, "symmetric"),
+                        flag(d, "transitive"), flag(d, "navigation"), flag(d, "locator")));
+            });
+        }
+
+        Map<String, List<String>> enums = new LinkedHashMap<>();
+        if (m.get("enums") != null) {
+            map(m.get("enums"), "enums").forEach((k, v) -> enums.put(k, List.copyOf(strings(v, "enum " + k))));
+        }
+
+        List<Required> required = new ArrayList<>();
+        if (m.get("required") != null) {
+            if (!(m.get("required") instanceof List<?> list)) {
+                throw new Invalid("required must be a list");
+            }
+            for (Object e : list) {
+                if (e instanceof Map<?, ?>) {
+                    Map<String, Object> d = map(e, "required entry");
+                    if (d.get("key") == null) {
+                        throw new Invalid("required entry without key: " + e);
+                    }
+                    required.add(new Required(String.valueOf(d.get("key")), strings(d.get("except"), "required except")));
+                } else if (e != null) {
+                    required.add(new Required(String.valueOf(e), Set.of()));
+                }
+            }
+        }
+
+        List<String> linkKeys = m.get("link_keys") == null
+                ? List.of("title", "alias", "stem")
+                : List.copyOf(strings(m.get("link_keys"), "link_keys"));
+        for (String k : linkKeys) {
+            if (!LINK_KEYS.contains(k)) {
+                throw new Invalid("link_keys allows path, title, alias, stem; got " + k);
+            }
+        }
+        String plainLink = m.get("plain_link") == null ? "links_to" : String.valueOf(m.get("plain_link"));
+
+        return new Ontology(Map.copyOf(types), Map.copyOf(predicates), Map.copyOf(enums), List.copyOf(required),
+                strings(m.get("properties"), "properties"), plainLink, linkKeys);
+    }
+
+    public Map<String, Type> types() {
+        return types;
+    }
+
+    public Map<String, Predicate> predicates() {
+        return predicates;
+    }
+
+    public Map<String, List<String>> enums() {
+        return enums;
+    }
+
+    public String plainLink() {
+        return plainLink;
+    }
+
+    public List<String> linkKeys() {
+        return linkKeys;
+    }
+
+    public List<String> requiredFor(String type) {
+        return required.stream().filter(r -> !r.except().contains(type)).map(Required::key).distinct().toList();
+    }
+
+    public boolean allowsKey(String type, String key) {
+        if (properties.contains(key) || predicates.containsKey(key) || requiredFor(type).contains(key)) {
+            return true;
+        }
+        Type t = types.get(type);
+        return t != null && t.properties().contains(key);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> map(Object o, String what) {
+        if (!(o instanceof Map<?, ?> raw)) {
+            throw new Invalid(what + " must be a mapping");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        ((Map<Object, Object>) raw).forEach((k, v) -> out.put(String.valueOf(k), v));
+        return out;
+    }
+
+    private static Set<String> strings(Object o, String what) {
+        if (o == null) {
+            return Set.of();
+        }
+        if (!(o instanceof List<?> list)) {
+            throw new Invalid(what + " must be a list");
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (Object e : list) {
+            if (e instanceof Map<?, ?> || e instanceof List<?>) {
+                throw new Invalid(what + " must be a list of names");
+            }
+            out.add(String.valueOf(e));
+        }
+        return Collections.unmodifiableSet(out);
+    }
+
+    private static boolean flag(Map<String, Object> d, String key) {
+        return Boolean.TRUE.equals(d.get(key));
+    }
+
+    private static Set<String> union(Set<String> a, Set<String> b) {
+        Set<String> s = new LinkedHashSet<>(a);
+        s.addAll(b);
+        return s;
+    }
+}

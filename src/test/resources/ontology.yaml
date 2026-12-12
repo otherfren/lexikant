@@ -1,0 +1,30 @@
+version: 1
+required:
+  - type
+  - title
+  - aliases
+  - summary
+  - status
+  - lang
+  - { key: topic, except: [meta, topic] }
+types:
+  topic:     { folder: themen }
+  concept:   { folder: begriffe }
+  principle: { folder: prinzipien }
+  person:    { folder: personen, properties: [born, died] }
+  work:      { folder: werke, properties: [year] }
+  meta:      { folder: "" }
+properties: [tags]
+enums:
+  status: [stub, draft, reviewed]
+predicates:
+  is_a:           { same_type: true, transitive: true }
+  topic:          { to: [topic] }
+  contrasts_with: { symmetric: true }
+  presupposes:    { from: [concept, principle], transitive: true }
+  held_by:        { from: [concept, principle], to: [person] }
+  author:         { from: [work], to: [person] }
+  source:         { to: [work], locator: true }
+  startpunkt:     { navigation: true }
+plain_link: links_to
+link_keys: [title, alias, stem]
