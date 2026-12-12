@@ -98,10 +98,14 @@ public final class Main {
             err.println("lexikant: first build failed, serving " + http.uri() + ": " + engine.status().error());
         }
         try {
-            watcher[0] = new WikiWatcher(c.wikiDir(), c.dataDir(), DEBOUNCE, engine::rebuild);
+            watcher[0] = new WikiWatcher(c.wikiDir(), c.dataDir(), DEBOUNCE, engine::rebuild, engine::watchProblem);
             watcher[0].start();
         } catch (IOException e) {
+            engine.watchProblem("not watching: " + Engine.oneLine(e));
             log.error("event=watch_failed error=\"{}\"", Engine.oneLine(e));
+        }
+        if (engine.status().watchError() != null) {
+            err.println("lexikant: changes are not picked up: " + engine.status().watchError());
         }
         try {
             http.join();

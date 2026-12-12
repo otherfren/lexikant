@@ -17,9 +17,12 @@ import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,24 +35,33 @@ public final class WikiWatcher implements AutoCloseable {
     private final Path excluded;
     private final long debounceNanos;
     private final Runnable action;
+    private final Consumer<String> onProblem;
     private final WatchService service;
     private final Map<WatchKey, Path> dirs = new HashMap<>();
     private final Thread thread;
 
-    public WikiWatcher(Path root, Path excluded, Duration debounce, Runnable action) throws IOException {
+    // onProblem gets what the watcher cannot see, null once it sees everything again
+    public WikiWatcher(Path root, Path excluded, Duration debounce, Runnable action, Consumer<String> onProblem)
+            throws IOException {
         this.root = root.toAbsolutePath().normalize();
         this.excluded = excluded == null ? null : excluded.toAbsolutePath().normalize();
         this.debounceNanos = debounce.toNanos();
         this.action = action;
+        this.onProblem = onProblem;
         this.service = this.root.getFileSystem().newWatchService();
         try {
-            registerTree(this.root);
+            this.root.register(service, ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY);
         } catch (IOException e) {
             service.close();
             throw e;
         }
+        registerTree(this.root);
         this.thread = new Thread(this::loop, "wiki-watcher");
         thread.setDaemon(true);
+        thread.setUncaughtExceptionHandler((t, e) -> {
+            LOG.error("event=watcher_died error=\"{}\"", Engine.oneLine(e));
+            onProblem.accept("watcher stopped: " + Engine.oneLine(e));
+        });
     }
 
     public void start() {
@@ -71,23 +83,50 @@ public final class WikiWatcher implements AutoCloseable {
                 || (excluded != null && p.startsWith(excluded));
     }
 
-    private void registerTree(Path start) throws IOException {
-        Files.walkFileTree(start, new SimpleFileVisitor<>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                if (ignored(dir)) {
+    // A directory that cannot be watched (no permission, inotify watch limit) is skipped and reported.
+    private void registerTree(Path start) {
+        List<String> skipped = new ArrayList<>();
+        String[] firstError = {null};
+        try {
+            Files.walkFileTree(start, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (ignored(dir)) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    try {
+                        dirs.put(dir.register(service, ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY), dir);
+                        return FileVisitResult.CONTINUE;
+                    } catch (IOException e) {
+                        return skip(dir, e);
+                    }
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException e) {
+                    return Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS) ? skip(file, e) : FileVisitResult.CONTINUE;
+                }
+
+                private FileVisitResult skip(Path dir, IOException e) {
+                    skipped.add(root.relativize(dir).toString());
+                    if (firstError[0] == null) {
+                        firstError[0] = Engine.oneLine(e);
+                    }
                     return FileVisitResult.SKIP_SUBTREE;
                 }
-                dirs.put(dir.register(service, ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY), dir);
-                return FileVisitResult.CONTINUE;
+            });
+        } catch (IOException e) {
+            skipped.add(root.relativize(start).toString());
+            firstError[0] = Engine.oneLine(e);
+        }
+        if (skipped.isEmpty()) {
+            if (start.equals(root)) {
+                onProblem.accept(null);
             }
-
-            @Override
-            public FileVisitResult visitFileFailed(Path file, IOException e) {
-                LOG.warn("event=watch_skipped path={} error=\"{}\"", file, Engine.oneLine(e));
-                return FileVisitResult.CONTINUE;
-            }
-        });
+            return;
+        }
+        LOG.warn("event=watch_incomplete skipped={} first={} error=\"{}\"", skipped.size(), skipped.get(0), firstError[0]);
+        onProblem.accept("not watching " + skipped.size() + " directories, first " + skipped.get(0) + ": " + firstError[0]);
     }
 
     private void loop() {
@@ -134,11 +173,7 @@ public final class WikiWatcher implements AutoCloseable {
                 continue;
             }
             if (event.kind() == ENTRY_CREATE && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                try {
-                    registerTree(p);
-                } catch (IOException e) {
-                    LOG.warn("event=watch_failed path={} error=\"{}\"", p, Engine.oneLine(e));
-                }
+                registerTree(p);
                 relevant = true;
             } else if (p.getFileName().toString().endsWith(".md") || dirs.containsValue(p)) {
                 relevant = true;
@@ -146,16 +181,16 @@ public final class WikiWatcher implements AutoCloseable {
         }
         if (!key.reset()) {
             dirs.remove(key);
+            if (root.equals(dir)) {
+                LOG.error("event=watch_lost path={}", root);
+                onProblem.accept("wiki directory gone");
+            }
         }
         return relevant;
     }
 
     private void rescan() {
-        try {
-            registerTree(root);
-        } catch (IOException e) {
-            LOG.warn("event=watch_failed path={} error=\"{}\"", root, Engine.oneLine(e));
-        }
+        registerTree(root);
     }
 
     private void run() {

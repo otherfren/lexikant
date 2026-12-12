@@ -38,9 +38,9 @@ public final class Engine implements AutoCloseable {
 
     public record Stores(H2Store store, SearchIndex index) {}
 
-    // state: building, ready, or failed when no build has succeeded yet
+    // state: building, ready, or failed when no build has succeeded yet; watchError: what file watching misses
     public record Status(String state, int pages, int edges, int findings, String lang, String pagesLang,
-                         Instant builtAt, long buildMs, String error) {}
+                         Instant builtAt, long buildMs, String error, String watchError) {}
 
     private static final Logger LOG = LoggerFactory.getLogger(Engine.class);
     private static final String LOCK_FILE = "lock";
@@ -61,7 +61,8 @@ public final class Engine implements AutoCloseable {
     private boolean closed;
     private volatile boolean closing;
     private volatile boolean building = true;
-    private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null);
+    private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null, null);
+    private volatile String watchError = "not started";
 
     private Engine(Path wikiDir, Ontology ontology, Path dataDir, String langOverride, FileChannel lockChannel,
                    Stores stores) {
@@ -159,7 +160,11 @@ public final class Engine implements AutoCloseable {
         Status s = last;
         String state = building ? "building" : serving ? "ready" : "failed";
         return new Status(state, s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(), s.buildMs(),
-                s.error());
+                s.error(), watchError);
+    }
+
+    public void watchProblem(String problem) {
+        watchError = problem;
     }
 
     public <T> T read(Function<Stores, T> query) {
@@ -201,7 +206,7 @@ public final class Engine implements AutoCloseable {
                 }
                 long ms = (System.nanoTime() - start) / 1_000_000;
                 last = new Status("ready", graph.nodes().size(), graph.edges().size(), graph.findings().size(), lang,
-                        pagesLang, Instant.now(), ms, null);
+                        pagesLang, Instant.now(), ms, null, null);
                 LOG.info("event=build pages={} edges={} findings={} lang={} ms={}", graph.nodes().size(),
                         graph.edges().size(), graph.findings().size(), lang, ms);
                 return true;
@@ -212,7 +217,7 @@ public final class Engine implements AutoCloseable {
                 }
                 Status s = last;
                 last = new Status(s.state(), s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(),
-                        s.buildMs(), oneLine(e));
+                        s.buildMs(), oneLine(e), null);
                 LOG.error("event=build_failed error=\"{}\"", oneLine(e));
                 return false;
             } finally {
