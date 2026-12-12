@@ -1,112 +1,114 @@
-# lexikant design (draft, open for discussion)
+# lexikant design
 
-Status: draft. Nothing here is decided until the open questions are answered.
+Status: decisions agreed 2026-12-12; task list awaits go-ahead.
 
 ## Goal
 
-Read an Obsidian-style wiki with a custom ontology, store it as a graph,
-and expose it read-only over MCP with BM25 search for German and English
-queries. The vault stays the source of truth; the store is a derived index
-that can be rebuilt from scratch at any time.
+One fat jar, started once per wiki. It reads a wiki directory (Obsidian-style
+Markdown, typed links, per-wiki ontology), keeps a property graph in H2 and a
+BM25 index in Lucene, serves both read-only over MCP (HTTP), and rebuilds when
+files change. The wiki directory is the source of truth and is never written.
 
-## Input, as measured on the sample vault (2026-12-12)
+```
+java -jar lexikant.jar <wiki-dir> [--port N] [--bind ADDR] [--data DIR] [--lang de|en]
+```
 
-| Measure | Value |
+## Decisions
+
+| Topic | Decision |
 |---|---|
-| Pages (`.md`, all with front matter) | 3674 |
-| Page types in use | 14 (13 declared + `organization`) |
-| `##` sections (search chunks) | 22940 |
-| Words | 1.18 M |
-| Typed links in body (`[[pred::Target]]`) | 20477, of which `source` 18895 |
-| Link values in front matter | 7777, of which `topic` 6772 |
-| Plain links (`[[Target]]`) | 36532 |
-| Links with display text (`[[Target\|text]]`) | 2883 |
-| Heading anchors, embeds | 0, 0 |
-| Page language | `de` throughout; English only in aliases, work titles, terms |
+| Data model | Property graph: page = node, label = `type`, typed link = edge, `source` edges carry a locator. RDF only as a possible later export. |
+| Stack | Java, Maven, fat jar (shade). |
+| Graph store | H2, embedded, file-based. |
+| Search | Lucene directly (BM25 is its default similarity). H2 full-text is not used. |
+| MCP | Official Java SDK, fixed tools, read-only, no free-form query tool. |
+| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication. |
+| Ontology | `ontology.yaml` in the wiki root, mandatory. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. |
+| Deviations | Imported and reported through `wiki_health`, never a failed import. |
+| Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
+| Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable. |
+| Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. |
+| Tool names | Mirror moltrepublic's read tools. |
 
-Ontology features that drive the design:
+Versions found on Maven Central on 2026-12-12: MCP SDK 2.2.1, H2 2.5.252,
+Lucene 10.6.1, SnakeYAML 2.7, JUnit 6.1.3. Local: JDK 25, Maven 3.9.9. Jetty
+version to be picked at implementation.
 
-- Node label = `type`; scalar front matter = node properties.
-- Edge type = predicate, about 25, closed vocabulary, written in one
-  canonical direction. Plain links become `links_to`.
-- `source` edges carry a free-text locator (the rest of the list item).
-- Three symmetric predicates (stored once), four transitive ones.
-- Domain/range per predicate.
-- Links resolve by title, alias, or (for works) file stem.
-- Three navigation predicates are excluded from the content graph.
+## Input, as measured on the sample wiki
 
-Deviations found in the sample; the importer must report these, not guess:
+3674 pages, 14 types, 22940 `##` sections, 1.18 M words, about 64k links
+(20477 typed in body, 7777 in front matter, 36532 plain). All pages `lang: de`
+with English aliases. Deviations present: one undeclared type, undeclared
+predicate and keys, 2 duplicate file stems, 1 duplicate title, YAML block
+lists in 68 front matter lines.
 
-- Undeclared type `organization` (2 pages).
-- Undeclared predicates `related` (3), front matter keys `birth`/`death` (1 each).
-- File stem is declared the stable ID, but 2 stems occur twice (a
-  `concept` and an `application` each), and 1 title occurs twice.
-- 68 front matter lines use YAML block lists despite the "flat YAML" rule.
-- `lang` and `status` missing on 5 and 6 pages.
+## Import
 
-## Decision: property graph, not RDF
+1. Read `ontology.yaml`.
+2. Parse every `.md` outside hidden directories: front matter with a real YAML
+   parser (all scalars as strings), body split at `##`, links `[[pred::Target|text]]`
+   outside code spans and fences.
+3. Node id is the wiki-relative path including `.md`, as in moltrepublic.
+4. Resolve link targets by the ontology's `link_keys`. Several candidates:
+   narrow by the predicate's `to` types; still several: no edge, finding
+   `ambiguous_link`. None: finding `dangling_link`.
+5. Front matter key that is a declared predicate becomes edges; other keys
+   become node properties.
+6. Symmetric predicates are stored once. Navigation predicates are dropped.
+   Plain links become the ontology's `plain_link` edge type.
+7. Findings: undeclared type, predicate, key or enum value; missing required
+   key; `from`/`to`/`same_type` violation; dangling and ambiguous link;
+   duplicate title or stem; orphan; broken front matter.
 
-- 18895 of the typed edges need an edge property (the locator). In RDF
-  that means reification or RDF-star on the dominant edge type.
-- The ontology already defines the property-graph mapping itself.
-- The vocabulary is small and closed. The only inference needed is
-  symmetric and transitive closure, which is a traversal, not a reasoner.
-- Embedded RDF stores bring no BM25, so search would live elsewhere anyway.
-- RDF/SKOS stays available as an export, using the mapping table in the
-  ontology.
+## Stores
 
-Node identity is the vault-relative path without extension. Stem, title
-and aliases are lookup keys; an ambiguous key is a validation error.
+H2 tables: `node`, `node_prop`, `name` (lookup keys), `section`, `edge`
+(src, dst, predicate, locator, section, header flag), `finding`.
+Traversal (neighbors, transitive closure) runs as breadth-first search over
+indexed `edge` lookups.
 
-## Components
+Lucene: one document per `##` section, `summary` prepended as the sample
+ontology's RAG rule asks. Text fields per language; German uses lowercase,
+stop words, normalization, light stemming, plus a second field with compound
+splitting at lower weight. The compound dictionary is the wiki's own
+vocabulary, so no external word list. Name fields (title, aliases) are
+indexed in both languages and weighted higher.
 
-| Part | Choice | Verdict |
-|---|---|---|
-| Language | Rust | single static binary next to the vault |
-| Markdown / front matter | `pulldown-cmark`, a YAML crate | wikilink + `pred::` parsing is a small custom pass |
-| Ontology | machine-readable schema file in this repo | derived once from `ontology.md`; types, predicates, domain/range, symmetric/transitive, required fields |
-| Search | `tantivy` | BM25, German and English stemmers, compound splitting filter |
-| MCP | `rmcp` (official Rust SDK), stdio | 3.12.x seen on docs.rs, to be pinned at implementation |
-| Graph store | see open question 1 | |
+A rebuild replaces both stores under a write lock; queries hold a read lock.
 
-Versions and exact APIs are verified against the real crates before
-implementation; nothing above is pinned yet.
+## MCP tools
 
-### Search
+Arguments and reply keys follow moltrepublic where the tool exists there.
 
-- One document per `##` section, `summary` prepended, as the ontology
-  specifies. Metadata: path, title, type, topics, status, cited works.
-- Body: German analyzer (lowercase, compound split, German stemmer).
-- Title and aliases: indexed raw, German-stemmed and English-stemmed,
-  boosted. This is where English queries hit, since page text is German.
-- A query runs against all fields; no language detection.
-- Filters: type, topic, status.
+| Tool | Answer |
+|---|---|
+| `wiki_search` | BM25 hits (page, section, snippet, score). Lucene query syntax. Filters: `type`, `folder`, `tags`, `props`, `relation`. |
+| `wiki_get` | One page in full, by `path`. |
+| `wiki_list` | Pages under a folder prefix, paged. |
+| `wiki_links` | One page's edges, `direction`, `predicate`, with locator and header flag. |
+| `wiki_neighbors` | Pages within `depth` hops, or the transitive closure of one predicate. |
+| `wiki_resolve` | What a name binds to, and the candidates. |
+| `wiki_props` | Keys and predicates in use, with counts, next to what the ontology declares. |
+| `wiki_health` | Findings per kind with totals, plus index state. |
 
-### MCP tools (read-only)
+Not mirrored: everything that writes, votes, or concerns uploads, chain
+revisions and semantic models.
 
-`search`, `get` (page or section), `neighbors` (predicate, direction,
-transitive), `path` (between two nodes), `schema` (types and predicates
-with usage counts), `health` (validation report).
+## Tasks (test-first, each a commit)
 
-## Open questions
+1. Maven skeleton, fat jar, CLI argument parsing and start-up refusals.
+2. `ontology.yaml` loader and validation of the file itself.
+3. Page parser.
+4. Graph builder with link resolution and findings.
+5. H2 store and traversal.
+6. Lucene index, analyzers, query, filters.
+7. Engine: build, atomic swap, file watcher.
+8. MCP tools and HTTP transport.
+9. `ontology.yaml` for the sample wiki; full run against it; measure build
+   time and check search quality on German compounds and English aliases.
+10. README.
 
-1. **Graph store.** At 3.7k nodes and 64k edges any store works; the
-   question is the query surface.
-   - SQLite (node and edge tables, recursive CTEs): most durable, fixed
-     tools only. Recommended if agents use the tools above.
-   - Ladybug (community fork of the archived Kuzu, Cypher, C++ via FFI):
-     recommended only if agents should send free-form Cypher. Young fork,
-     maintenance to be checked.
-   - Pure-Rust newcomers (Grafeo and others): unproven.
-2. **Free-form query tool** for agents (Cypher), or fixed tools only?
-   Decides question 1.
-3. **Ingest path.** A directory dump as today, or the live wiki that the
-   sample's own tooling (`wiki_get`, `wiki_neighbors`, ...) serves? And
-   rebuild on demand or watch for changes?
-4. **Tool names.** Mirror the existing `wiki_*` names or use new ones?
-5. **Compound dictionary.** The splitter needs a German word list;
-   source and license to be chosen.
-6. **Strictness.** Should deviations (list above) fail the import or be
-   imported and reported?
-7. **Vectors.** The ontology mentions RAG. BM25 only for now, or plan for
-   embeddings?
+## Out of scope for now
+
+Embeddings and hybrid search, writing to the wiki, authentication, stdio
+transport, RDF export.
