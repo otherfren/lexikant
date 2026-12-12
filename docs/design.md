@@ -1,6 +1,6 @@
 # lexikant design
 
-Status: decisions agreed 2026-12-12; task list awaits go-ahead.
+Status: agreed 2026-12-12, in implementation.
 
 ## Goal
 
@@ -10,7 +10,7 @@ BM25 index in Lucene, serves both read-only over MCP (HTTP), and rebuilds when
 files change. The wiki directory is the source of truth and is never written.
 
 ```
-java -jar lexikant.jar <wiki-dir> [--port N] [--bind ADDR] [--data DIR] [--lang de|en]
+java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--lang de|en]
 ```
 
 ## Decisions
@@ -23,7 +23,7 @@ java -jar lexikant.jar <wiki-dir> [--port N] [--bind ADDR] [--data DIR] [--lang 
 | Search | Lucene directly (BM25 is its default similarity). H2 full-text is not used. |
 | MCP | Official Java SDK, fixed tools, read-only, no free-form query tool. |
 | Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication. |
-| Ontology | `ontology.yaml` in the wiki root, mandatory. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. |
+| Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. |
 | Deviations | Imported and reported through `wiki_health`, never a failed import. |
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
 | Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable. |
@@ -44,7 +44,7 @@ lists in 68 front matter lines.
 
 ## Import
 
-1. Read `ontology.yaml`.
+1. Read the ontology file.
 2. Parse every `.md` outside hidden directories: front matter with a real YAML
    parser (all scalars as strings), body split at `##`, links `[[pred::Target|text]]`
    outside code spans and fences.
@@ -71,7 +71,10 @@ Lucene: one document per `##` section, `summary` prepended as the sample
 ontology's RAG rule asks. Text fields per language; German uses lowercase,
 stop words, normalization, light stemming, plus a second field with compound
 splitting at lower weight. The compound dictionary is the wiki's own
-vocabulary, so no external word list. Name fields (title, aliases) are
+vocabulary, so no external word list. The splitter is our own small filter:
+it accepts a word only if dictionary words cover it completely. Lucene's
+`DictionaryCompoundWordTokenFilter` emits every dictionary substring, which
+with a corpus-derived dictionary is mostly noise. Name fields (title, aliases) are
 indexed in both languages and weighted higher.
 
 A rebuild replaces both stores under a write lock; queries hold a read lock.
