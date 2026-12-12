@@ -1,6 +1,6 @@
 # lexikant design
 
-Status: agreed 2026-12-12, in implementation.
+Status: agreed and built 2026-12-12; describes the code as it is.
 
 ## Goal
 
@@ -22,12 +22,12 @@ java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--da
 | Graph store | H2, embedded, file-based. |
 | Search | Lucene directly (BM25 is its default similarity). H2 full-text is not used. |
 | MCP | Official Java SDK, fixed tools, read-only, no free-form query tool. |
-| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication. Requests with an `Origin` header are refused; on loopback the `Host` must be a loopback name (DNS rebinding). |
+| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication, and a non-loopback bind says so at start-up. Requests with an `Origin` header are refused; on loopback the `Host` must be a loopback name (DNS rebinding). Requests are capped at 1 MiB. |
 | Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. |
 | Deviations | Imported and reported through `wiki_health`, never a failed import. |
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
 | Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable: unopenable stores are wiped once. A lock file keeps a second instance out. |
-| Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. |
+| Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. A directory the watcher cannot watch (permission, inotify limit) or a vanished wiki shows in `wiki_health` as `status.watch_error`. |
 | Tool names | Mirror moltrepublic's read tools. |
 
 Versions found on Maven Central on 2026-12-12: MCP SDK 2.2.1, H2 2.5.252,
@@ -57,8 +57,11 @@ lists in 68 front matter lines.
 6. Symmetric predicates are stored once. Navigation predicates are dropped.
    Plain links become the ontology's `plain_link` edge type.
 7. Findings: undeclared type, predicate, key or enum value; missing required
-   key; `from`/`to`/`same_type` violation; dangling and ambiguous link;
-   duplicate title or stem; orphan; broken front matter.
+   key (`(empty)` when present without a value); `from`/`to`/`same_type`
+   violation, naming the link target; dangling and ambiguous link; duplicate
+   title or stem; orphan (no incoming edge, a symmetric edge counts for both
+   ends, pages of type `meta` are exempt); broken front matter (also YAML
+   whose aliases expand past 10000 values).
 
 ## Stores
 
@@ -87,9 +90,15 @@ page containing one of its parts. Each query word scores by its best field
 title_parts hold the same name. The dictionary and language are stored in
 the Lucene commit's user data, atomic with the index.
 
-A rebuild fills H2's inactive schema and prepares a Lucene commit beside the served state;
-only the swap (pointer flip, Lucene commit) takes the write lock, queries hold the read
-lock. A failure before the swap keeps the old state in both stores.
+A rebuild fills H2's inactive schema on a connection of its own, so graph queries are not
+blocked, and prepares a Lucene commit beside the served state. Only the swap (pointer flip,
+Lucene commit) takes the write lock; queries hold the read lock. The replaced generation
+stays intact until the next rebuild, so a failed Lucene commit flips the pointer back: any
+failed rebuild keeps the old state in both stores and reports its error in `wiki_health`.
+
+Query limits: at most 2000 characters; a hyphenated word is a phrase per field;
+regular expressions are searched as text; a fuzzy word expands to 10 terms; a query
+over Lucene's 1024 clauses is refused.
 
 ## MCP tools
 
@@ -108,20 +117,6 @@ Arguments and reply keys follow moltrepublic where the tool exists there.
 
 Not mirrored: everything that writes, votes, or concerns uploads, chain
 revisions and semantic models.
-
-## Tasks (test-first, each a commit)
-
-1. Maven skeleton, fat jar, CLI argument parsing and start-up refusals.
-2. `ontology.yaml` loader and validation of the file itself.
-3. Page parser.
-4. Graph builder with link resolution and findings.
-5. H2 store and traversal.
-6. Lucene index, analyzers, query, filters.
-7. Engine: build, atomic swap, file watcher.
-8. MCP tools and HTTP transport.
-9. `ontology.yaml` for the sample wiki; full run against it; measure build
-   time and check search quality on German compounds and English aliases.
-10. README.
 
 ## Out of scope for now
 
