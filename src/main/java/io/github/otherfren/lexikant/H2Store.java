@@ -29,7 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
-// Methods are synchronized: a reader on the one connection would otherwise see replace()'s uncommitted rows.
+// Methods are synchronized: replace() points the one connection at the schema it is filling.
 public final class H2Store implements AutoCloseable {
 
     public static final class StoreException extends RuntimeException {
@@ -78,7 +78,7 @@ public final class H2Store implements AutoCloseable {
 
     private static final String[] SCHEMA = {
         "CREATE TABLE IF NOT EXISTS node (path VARCHAR PRIMARY KEY, stem VARCHAR, type VARCHAR, title VARCHAR,"
-                + " summary VARCHAR, lang VARCHAR, bytes INT, content CLOB)",
+                + " summary VARCHAR, lang VARCHAR, bytes INT, content VARCHAR)",
         "CREATE INDEX IF NOT EXISTS node_type ON node(type)",
         "CREATE TABLE IF NOT EXISTS node_prop (path VARCHAR, ord INT, k VARCHAR, v VARCHAR)",
         "CREATE INDEX IF NOT EXISTS node_prop_path ON node_prop(path)",
@@ -87,7 +87,7 @@ public final class H2Store implements AutoCloseable {
         "CREATE INDEX IF NOT EXISTS node_list_path ON node_list(path)",
         "CREATE TABLE IF NOT EXISTS name (k VARCHAR, kind VARCHAR, path VARCHAR)",
         "CREATE INDEX IF NOT EXISTS name_k ON name(k, kind)",
-        "CREATE TABLE IF NOT EXISTS section (path VARCHAR, ord INT, heading VARCHAR, text CLOB)",
+        "CREATE TABLE IF NOT EXISTS section (path VARCHAR, ord INT, heading VARCHAR, text VARCHAR)",
         "CREATE INDEX IF NOT EXISTS section_path ON section(path)",
         "CREATE TABLE IF NOT EXISTS edge (src VARCHAR, dst VARCHAR, predicate VARCHAR, locator VARCHAR,"
                 + " section INT, header BOOLEAN)",
@@ -107,30 +107,49 @@ public final class H2Store implements AutoCloseable {
             .thenComparingInt(Link::section)
             .thenComparing(Link::locator, Comparator.nullsFirst(Comparator.naturalOrder()));
 
+    private static final List<String> GENERATIONS = List.of("G0", "G1");
+
     private final Connection conn;
     private final Ontology ontology;
     private final Set<String> symmetric = new HashSet<>();
+    private String active;
 
-    private H2Store(Connection conn, Ontology ontology) {
+    private H2Store(Connection conn, Ontology ontology, String active) {
         this.conn = conn;
         this.ontology = ontology;
+        this.active = active;
         ontology.predicates().values().stream().filter(Predicate::symmetric).map(Predicate::name).forEach(symmetric::add);
     }
 
     public static H2Store open(Path dataDir, Ontology ontology) {
         try {
             Files.createDirectories(dataDir);
+            // RETENTION_TIME=0 lets a rebuild reuse the space just freed; it trades crash safety, the store is disposable
             Connection c = DriverManager.getConnection(
-                    "jdbc:h2:file:" + dataDir.toAbsolutePath().resolve("graph"), "sa", "");
+                    "jdbc:h2:file:" + dataDir.toAbsolutePath().resolve("graph") + ";COMPRESS=TRUE;RETENTION_TIME=0", "sa", "");
             try (Statement s = c.createStatement()) {
-                for (String ddl : SCHEMA) {
-                    s.execute(ddl);
+                for (String g : GENERATIONS) {
+                    s.execute("CREATE SCHEMA IF NOT EXISTS " + g);
+                    s.execute("SET SCHEMA " + g);
+                    for (String ddl : SCHEMA) {
+                        s.execute(ddl);
+                    }
                 }
+                s.execute("CREATE TABLE IF NOT EXISTS PUBLIC.meta (active VARCHAR)");
+                String active;
+                try (ResultSet rs = s.executeQuery("SELECT active FROM PUBLIC.meta")) {
+                    active = rs.next() ? rs.getString(1) : null;
+                }
+                if (active == null) {
+                    active = GENERATIONS.get(0);
+                    s.execute("INSERT INTO PUBLIC.meta VALUES ('" + active + "')");
+                }
+                s.execute("SET SCHEMA " + active);
+                return new H2Store(c, ontology, active);
             } catch (SQLException e) {
                 c.close();
                 throw e;
             }
-            return new H2Store(c, ontology);
         } catch (SQLException | IOException e) {
             throw new StoreException("cannot open graph store in " + dataDir, e);
         }
@@ -145,25 +164,36 @@ public final class H2Store implements AutoCloseable {
         }
     }
 
+    // Fills the inactive schema and flips the pointer in one commit; DELETE of the old rows instead
+    // would keep them in H2's undo log and more than double the file per rebuild.
     public synchronized void replace(Graph graph) {
-        try {
+        String target = GENERATIONS.get(1 - GENERATIONS.indexOf(active));
+        try (Statement s = conn.createStatement()) {
+            truncate(s, target);
+            s.execute("SET SCHEMA " + target);
             conn.setAutoCommit(false);
             try {
-                try (Statement s = conn.createStatement()) {
-                    for (String t : TABLES) {
-                        s.executeUpdate("DELETE FROM " + t);
-                    }
-                }
                 insert(graph);
+                s.executeUpdate("UPDATE PUBLIC.meta SET active = '" + target + "'");
                 conn.commit();
             } catch (SQLException | RuntimeException e) {
                 conn.rollback();
+                s.execute("SET SCHEMA " + active);
                 throw e;
             } finally {
                 conn.setAutoCommit(true);
             }
+            String old = active;
+            active = target;
+            truncate(s, old);
         } catch (SQLException e) {
             throw new StoreException("replace failed", e);
+        }
+    }
+
+    private static void truncate(Statement s, String schema) throws SQLException {
+        for (String t : TABLES) {
+            s.execute("TRUNCATE TABLE " + schema + "." + t);
         }
     }
 
@@ -317,7 +347,7 @@ public final class H2Store implements AutoCloseable {
     }
 
     // "a/b", "a/b/" and "/a/b" all mean the folder a/b; empty means everything
-    static String folderPattern(String prefix) {
+    static String folder(String prefix) {
         String p = prefix == null ? "" : prefix.strip();
         while (p.startsWith("/")) {
             p = p.substring(1);
@@ -325,10 +355,12 @@ public final class H2Store implements AutoCloseable {
         while (p.endsWith("/")) {
             p = p.substring(0, p.length() - 1);
         }
-        if (p.isEmpty()) {
-            return "%";
-        }
-        return p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%";
+        return p;
+    }
+
+    private static String folderPattern(String prefix) {
+        String p = folder(prefix);
+        return p.isEmpty() ? "%" : p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%";
     }
 
     public synchronized Links links(String path, String direction, String predicate, int offset, int limit) {

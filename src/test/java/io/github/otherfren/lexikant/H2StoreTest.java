@@ -91,6 +91,10 @@ class H2StoreTest {
         assertThat(store.get("a.md")).isPresent();
         assertThat(store.stats().nodes()).isEqualTo(1);
         assertThat(store.stats().edges()).isZero();
+        store.close();
+        store = H2Store.open(dataDir, ONTOLOGY);
+        assertThat(store.get("a.md")).isPresent();
+        assertThat(store.stats().nodes()).isEqualTo(1);
     }
 
     @Test
@@ -101,6 +105,9 @@ class H2StoreTest {
         assertThatThrownBy(() -> store.replace(bad)).isInstanceOf(H2Store.StoreException.class);
         assertThat(store.stats().nodes()).isEqualTo(9);
         assertThat(store.get("begriffe/eigentum.md")).isPresent();
+        store.close();
+        store = H2Store.open(dataDir, ONTOLOGY);
+        assertThat(store.stats().nodes()).isEqualTo(9);
     }
 
     @Test
