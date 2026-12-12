@@ -45,6 +45,7 @@ import org.apache.lucene.queryparser.classic.QueryParser;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -62,6 +63,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 
 public final class SearchIndex implements AutoCloseable {
 
@@ -88,6 +90,9 @@ public final class SearchIndex implements AutoCloseable {
     static final int MAX_KEYWORD = 1000;
     static final int MIN_WORD_COUNT = 3;
     static final float TIE_BREAKER = 0.1f;
+    // eight fields per word share Lucene's limit of 1024 clauses
+    static final int FUZZY_EXPANSIONS = 10;
+    static final int MAX_OFFSET = 10_000;
 
     private static final String PATH = "path";
     private static final String ORD = "ord";
@@ -253,50 +258,60 @@ public final class SearchIndex implements AutoCloseable {
     public Result search(String query, Filter filter, int offset, int limit) {
         int lim = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
         int off = Math.max(0, offset);
+        if (off > MAX_OFFSET) {
+            return new Result(List.of(), false);
+        }
         Filter f = filter == null ? Filter.NONE : filter;
         boolean scored = query != null && !query.isBlank();
         if (!scored && f.isEmpty()) {
             return new Result(List.of(), false);
         }
-        return withSearcher(s -> {
-            Query text = scored ? parse(query, s) : new MatchAllDocsQuery();
-            BooleanQuery.Builder b = new BooleanQuery.Builder().add(text, Occur.MUST);
-            filters(f).forEach(q -> b.add(q, Occur.FILTER));
-            Query q = b.build();
-            Set<String> terms = scored ? terms(text) : Set.of();
+        try {
+            return withSearcher(s -> hits(s, query, f, off, lim));
+        } catch (IndexSearcher.TooManyClauses | TooComplexToDeterminizeException e) {
+            throw new IllegalArgumentException("query: too many terms");
+        }
+    }
 
-            int need = off + lim + 1;
-            int n = Math.max(need * 3, 30);
-            List<ScoreDoc> picked = new ArrayList<>();
-            while (true) {
-                TopDocs top = scored ? s.search(q, n)
-                        : s.search(q, n, new Sort(new SortField(PATH, SortField.Type.STRING), new SortField(ORD, SortField.Type.LONG)));
-                picked.clear();
-                Map<String, Integer> perPage = new HashMap<>();
-                for (ScoreDoc sd : top.scoreDocs) {
-                    String path = s.storedFields().document(sd.doc, Set.of(PATH)).get(PATH);
-                    if (perPage.merge(path, 1, Integer::sum) <= PER_PAGE) {
-                        picked.add(sd);
-                        if (picked.size() == need) {
-                            break;
-                        }
+    private Result hits(LangSearcher s, String query, Filter f, int off, int lim) throws IOException {
+        boolean scored = query != null && !query.isBlank();
+        Query text = scored ? parse(query, s) : new MatchAllDocsQuery();
+        BooleanQuery.Builder b = new BooleanQuery.Builder().add(text, Occur.MUST);
+        filters(f).forEach(q -> b.add(q, Occur.FILTER));
+        Query q = b.build();
+        Set<String> terms = scored ? terms(text) : Set.of();
+
+        int need = off + lim + 1;
+        int n = Math.max(need * 3, 30);
+        List<ScoreDoc> picked = new ArrayList<>();
+        while (true) {
+            TopDocs top = scored ? s.search(q, n)
+                    : s.search(q, n, new Sort(new SortField(PATH, SortField.Type.STRING), new SortField(ORD, SortField.Type.LONG)));
+            picked.clear();
+            Map<String, Integer> perPage = new HashMap<>();
+            for (ScoreDoc sd : top.scoreDocs) {
+                String path = s.storedFields().document(sd.doc, Set.of(PATH)).get(PATH);
+                if (perPage.merge(path, 1, Integer::sum) <= PER_PAGE) {
+                    picked.add(sd);
+                    if (picked.size() == need) {
+                        break;
                     }
                 }
-                if (picked.size() == need || top.scoreDocs.length < n) {
-                    break;
-                }
-                n *= 4;
             }
-            List<Hit> hits = new ArrayList<>();
-            for (ScoreDoc sd : picked.subList(Math.min(off, picked.size()), Math.min(off + lim, picked.size()))) {
-                Document d = s.storedFields().document(sd.doc);
-                String body = d.get(BODY);
-                hits.add(new Hit(d.get(PATH), d.get(TITLE), d.get(TYPE), d.get(HEADING),
-                        d.getField(ORD).numericValue().intValue(), scored ? sd.score : 0f,
-                        snippet(body, firstMatch(body, terms, s))));
+            if (picked.size() == need || top.scoreDocs.length < n) {
+                break;
             }
-            return new Result(hits, picked.size() == need);
-        });
+            n *= 4;
+        }
+        List<Hit> hits = new ArrayList<>();
+        for (ScoreDoc sd : picked.subList(Math.min(off, picked.size()), Math.min(off + lim, picked.size()))) {
+            Document d = s.storedFields().document(sd.doc);
+            String body = d.get(BODY);
+            hits.add(new Hit(d.get(PATH), d.get(TITLE), d.get(TYPE), d.get(HEADING),
+                    d.getField(ORD).numericValue().intValue(), scored ? sd.score : 0f,
+                    snippet(body, firstMatch(body, terms, s))));
+        }
+        return new Result(hits, picked.size() == need);
     }
 
     private interface SearcherFunction<T> {
@@ -334,13 +349,30 @@ public final class SearchIndex implements AutoCloseable {
             protected Query getMultiFieldQuery(List<Query> queries) {
                 return queries.isEmpty() ? null : new DisjunctionMaxQuery(queries, TIE_BREAKER);
             }
+
+            // an automaton per field can exhaust the determinization limit or the clause count
+            @Override
+            protected Query getRegexpQuery(String field, String termStr) throws ParseException {
+                throw new ParseException("regular expressions are not supported");
+            }
+
+            @Override
+            protected Query newFuzzyQuery(Term term, float minimumSimilarity, int prefixLength) {
+                int edits = FuzzyQuery.floatToEdits(minimumSimilarity, term.text().codePointCount(0, term.text().length()));
+                return new FuzzyQuery(term, edits, prefixLength, FUZZY_EXPANSIONS, FuzzyQuery.defaultTranspositions);
+            }
         };
         // otherwise a multi-word query bypasses getMultiFieldQuery
         parser.setSplitOnWhitespace(true);
+        // non-aggression: one phrase per field, not its tokens summed over all fields
+        parser.setAutoGeneratePhraseQueries(true);
         Query q;
         try {
             q = parser.parse(query);
         } catch (ParseException e) {
+            if (e.getCause() instanceof IndexSearcher.TooManyClauses tooMany) {
+                throw tooMany;
+            }
             try {
                 q = parser.parse(QueryParser.escape(query));
             } catch (ParseException e2) {

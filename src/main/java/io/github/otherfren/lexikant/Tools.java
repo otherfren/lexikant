@@ -30,6 +30,7 @@ public final class Tools {
 
     static final int MAX_LIMIT = 500;
     static final int DEFAULT_LIMIT = 100;
+    static final int MAX_QUERY = 2000;
     private static final String DANGLING = "dangling_link";
     private static final String ORPHAN = "orphan";
 
@@ -143,6 +144,9 @@ public final class Tools {
 
     Map<String, Object> search(Map<String, Object> a) {
         String query = str(a, "query");
+        if (query != null && query.length() > MAX_QUERY) {
+            throw new Failure("query: at most " + MAX_QUERY + " characters");
+        }
         List<String> tags = strings(a, "tags");
         Map<String, String> props = propFilter(a);
         Map<String, Object> relation = object(a, "relation");

@@ -93,6 +93,56 @@ class SearchIndexTest {
     }
 
     @Test
+    void aHyphenatedWordIsAPhraseScoredByItsBestField() {
+        index.rebuild(graph(
+                "prinzipien/nap.md", "---\ntitle: Nichtaggressionsprinzip\naliases: [Non-Aggression Principle, NAP]\n---\n"
+                        + "Der Grundsatz verbietet, Gewalt einzuleiten.",
+                "begriffe/aggression.md", "---\ntitle: Aggression\naliases: [Aggression]\n---\n"
+                        + "Aggression ist Gewalt. Aggression gegen Personen. Aggression gegen Sachen. Kein Prinzip."),
+                "de");
+        assertThat(index.query("non-aggression")).isInstanceOf(DisjunctionMaxQuery.class);
+        assertThat(paths("non-aggression principle")).first().isEqualTo("prinzipien/nap.md");
+    }
+
+    @Test
+    void regularExpressionsAreNotEvaluated() {
+        assertThat(paths("/(a|b)*a(a|b){25}/")).isEmpty();
+        assertThat(paths("/eigen.*/")).isEmpty();
+    }
+
+    @Test
+    void fuzzyWordsExpandToFewTerms() {
+        List<String> pages = new ArrayList<>();
+        for (char a = 'a'; a <= 'j'; a++) {
+            for (char b = 'a'; b <= 'j'; b++) {
+                String w = "wort" + a + b;
+                pages.add("w/" + w + ".md");
+                pages.add("---\ntitle: " + w + "\naliases: [" + w + "]\n---\n" + w + " steht hier.");
+            }
+        }
+        index.rebuild(graph(pages.toArray(String[]::new)), "de");
+        assertThat(paths("wortaa~ wortbb~ wortcc~")).isNotEmpty();
+    }
+
+    @Test
+    void tooManyTermsIsAnArgumentError() {
+        for (int words : new int[] {300, 1100}) {
+            String query = String.join(" ", java.util.stream.IntStream.range(0, words).mapToObj(i -> "wort" + i).toList());
+            assertThatThrownBy(() -> index.search(query, Filter.NONE, 0, 10))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage("query: too many terms");
+        }
+    }
+
+    @Test
+    void anOffsetBeyondTheHitsFindsNothing() {
+        for (int offset : new int[] {1_000_000_000, Integer.MAX_VALUE}) {
+            Result r = index.search("Eigentum", Filter.NONE, offset, 10);
+            assertThat(r.hits()).isEmpty();
+            assertThat(r.more()).isFalse();
+        }
+    }
+
+    @Test
     void summaryIsSearchable() {
         assertThat(paths("Herrschaftsrecht")).containsOnly("begriffe/eigentum.md");
     }

@@ -104,6 +104,34 @@ class ToolsTest {
     }
 
     @Test
+    void searchRefusesQueriesThatAreTooLongOrTooBroad() {
+        assertThatThrownBy(() -> tools.call("wiki_search", Map.of("query", "x".repeat(Tools.MAX_QUERY + 1))))
+                .isInstanceOf(Tools.Failure.class).hasMessage("query: at most " + Tools.MAX_QUERY + " characters");
+        String many = String.join(" ", java.util.stream.IntStream.range(0, 300).mapToObj(i -> "w" + i).toList());
+        assertThatThrownBy(() -> tools.call("wiki_search", Map.of("query", many)))
+                .isInstanceOf(Tools.Failure.class).hasMessage("query: too many terms");
+        assertThat(items(tools.call("wiki_search", Map.of("query", "Eigentum", "cursor", Integer.MAX_VALUE)), "hits")).isEmpty();
+        assertThat(items(tools.call("wiki_search", Map.of("query", "*:*")), "hits")).isNotEmpty();
+    }
+
+    @Test
+    void pathsAreOnlyLookedUpInTheStore() {
+        for (String path : List.of("../wiki/begriffe/recht.md", "/etc/passwd", "begriffe/../begriffe/recht.md", "%", "")) {
+            assertThatThrownBy(() -> tools.call("wiki_get", Map.of("path", path))).isInstanceOf(Tools.Failure.class);
+            assertThatThrownBy(() -> tools.call("wiki_links", Map.of("path", path))).isInstanceOf(Tools.Failure.class);
+        }
+        for (String prefix : List.of("..", "../wiki/begriffe", "%", "_egriffe", "begriffe/..")) {
+            assertThat(tools.call("wiki_list", Map.of("prefix", prefix))).containsEntry("total", 0);
+        }
+        assertThatThrownBy(() -> tools.call("wiki_get", Map.of("path", 42)))
+                .isInstanceOf(Tools.Failure.class).hasMessage("path: expected a string");
+        assertThatThrownBy(() -> tools.call("wiki_neighbors", Map.of("path", "begriffe/recht.md", "transitive", "ja")))
+                .isInstanceOf(Tools.Failure.class).hasMessage("transitive: expected true or false");
+        assertThatThrownBy(() -> tools.call("wiki_health", Map.of("limit", 1.5)))
+                .isInstanceOf(Tools.Failure.class).hasMessage("limit: expected an integer");
+    }
+
+    @Test
     void getReturnsThePageInFull() {
         Map<String, Object> r = tools.call("wiki_get", Map.of("path", "begriffe/recht.md"));
         assertThat(r).containsEntry("reply", "wiki_document").containsEntry("path", "begriffe/recht.md")
