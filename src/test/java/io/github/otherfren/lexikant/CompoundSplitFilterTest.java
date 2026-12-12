@@ -52,6 +52,12 @@ class CompoundSplitFilterTest {
     }
 
     @Test
+    void prefersLongerWordsOverLinkingElements() {
+        assertThat(CompoundSplitFilter.split("kostenrechnung", Set.of("kost", "kosten", "rechnung")))
+                .containsExactly("kosten", "rechnung");
+    }
+
+    @Test
     void rejectsShortWordsShortPartsAndTrailingLinks() {
         assertThat(CompoundSplitFilter.split("bankgeld", Set.of("bank", "geld"))).containsExactly("bank", "geld");
         assertThat(CompoundSplitFilter.split("banküber", Set.of("bank", "über"))).containsExactly("bank", "über");

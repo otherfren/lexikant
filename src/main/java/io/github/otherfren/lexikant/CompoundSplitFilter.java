@@ -95,9 +95,11 @@ public final class CompoundSplitFilter extends TokenFilter {
         return List.copyOf(out);
     }
 
+    // on a tie the longer last word wins, so kosten|rechnung beats kost+en|rechnung
     private static void relax(int[] parts, int[] start, int[] end, int i, int j, int k) {
-        if (parts[i] + 1 < parts[k]) {
-            parts[k] = parts[i] + 1;
+        int n = parts[i] + 1;
+        if (n < parts[k] || (n == parts[k] && j - i > end[k] - start[k])) {
+            parts[k] = n;
             start[k] = i;
             end[k] = j;
         }
