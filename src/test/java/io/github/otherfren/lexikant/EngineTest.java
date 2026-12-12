@@ -1,0 +1,158 @@
+package io.github.otherfren.lexikant;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+
+import io.github.otherfren.lexikant.SearchIndex.Filter;
+import io.github.otherfren.lexikant.SearchIndex.Hit;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class EngineTest {
+
+    @TempDir
+    Path tmp;
+
+    private Path wiki;
+    private Path data;
+    private Engine engine;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        wiki = tmp.resolve("wiki");
+        data = tmp.resolve("data");
+        FixtureWiki.writeTo(wiki);
+        engine = Engine.open(wiki, OntologyTest.fixture(), data, null);
+    }
+
+    @AfterEach
+    void tearDown() throws IOException {
+        Files.setPosixFilePermissions(wiki.resolve("begriffe"), PosixFilePermissions.fromString("rwx------"));
+        engine.close();
+    }
+
+    private List<String> search(String query) {
+        return engine.read(s -> s.index().search(query, Filter.NONE, 0, 10)).hits().stream().map(Hit::path).toList();
+    }
+
+    private String content(String path) {
+        return engine.read(s -> s.store().get(path).map(H2Store.PageView::content).orElse(null));
+    }
+
+    @Test
+    void answersOnlyAfterTheFirstBuild() {
+        assertThat(engine.status().state()).isEqualTo("building");
+        assertThatThrownBy(() -> search("Datenbank")).isInstanceOf(Engine.Building.class);
+
+        assertThat(engine.rebuild()).isTrue();
+
+        assertThat(search("Datenbank")).first().isEqualTo("begriffe/norm.md");
+        assertThat(content("begriffe/norm.md")).contains("Regel des Handelns");
+        Engine.Status st = engine.status();
+        assertThat(st.state()).isEqualTo("ready");
+        assertThat(st.pages()).isEqualTo(9);
+        assertThat(st.edges()).isPositive();
+        assertThat(st.findings()).isNotNegative();
+        assertThat(st.lang()).isEqualTo("de");
+        assertThat(st.pagesLang()).isEqualTo("de");
+        assertThat(st.builtAt()).isNotNull();
+        assertThat(st.buildMs()).isNotNegative();
+        assertThat(st.error()).isNull();
+    }
+
+    @Test
+    void aChangedFileChangesBothStores() throws IOException {
+        engine.rebuild();
+        Path besitz = wiki.resolve("begriffe/besitz.md");
+        Files.writeString(besitz, Files.readString(besitz).replace("tatsächliche Herrschaft", "Zauberwort"));
+        Files.delete(wiki.resolve("begriffe/norm.md"));
+
+        assertThat(engine.rebuild()).isTrue();
+
+        assertThat(search("Zauberwort")).containsExactly("begriffe/besitz.md");
+        assertThat(content("begriffe/besitz.md")).contains("Zauberwort");
+        assertThat(search("Datenbank")).doesNotContain("begriffe/norm.md");
+        assertThat(content("begriffe/norm.md")).isNull();
+        assertThat(engine.status().pages()).isEqualTo(8);
+    }
+
+    @Test
+    void anUnreadableWikiKeepsTheOldAnswers() throws IOException {
+        engine.rebuild();
+        Files.setPosixFilePermissions(wiki.resolve("begriffe"), PosixFilePermissions.fromString("---------"));
+        assumeFalse(Files.isReadable(wiki.resolve("begriffe")), "running as root");
+
+        assertThat(engine.rebuild()).isFalse();
+
+        assertThat(search("Datenbank")).first().isEqualTo("begriffe/norm.md");
+        Engine.Status st = engine.status();
+        assertThat(st.state()).isEqualTo("ready");
+        assertThat(st.pages()).isEqualTo(9);
+        assertThat(st.error()).contains("begriffe");
+    }
+
+    @Test
+    void aFailureAfterBothStoresArePreparedKeepsBothOld() throws IOException {
+        engine.rebuild();
+        Path besitz = wiki.resolve("begriffe/besitz.md");
+        Files.writeString(besitz, Files.readString(besitz).replace("tatsächliche Herrschaft", "Zauberwort"));
+        engine.beforeSwap = g -> {
+            throw new IllegalStateException("injected");
+        };
+
+        assertThat(engine.rebuild()).isFalse();
+
+        assertThat(search("Zauberwort")).isEmpty();
+        assertThat(content("begriffe/besitz.md")).doesNotContain("Zauberwort");
+        assertThat(engine.status().error()).contains("injected");
+
+        engine.beforeSwap = g -> {};
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(search("Zauberwort")).containsExactly("begriffe/besitz.md");
+        assertThat(content("begriffe/besitz.md")).contains("Zauberwort");
+        assertThat(engine.status().error()).isNull();
+    }
+
+    @Test
+    void languageComesFromTheFlagElseThePages() throws IOException {
+        engine.close();
+        engine = Engine.open(wiki, OntologyTest.fixture(), data, "en");
+        engine.rebuild();
+        assertThat(engine.status().lang()).isEqualTo("en");
+        engine.close();
+
+        for (var e : FixtureWiki.PAGES.entrySet()) {
+            Files.writeString(wiki.resolve(e.getKey()), e.getValue().replace("lang: de", "lang: fr"));
+        }
+        engine = Engine.open(wiki, OntologyTest.fixture(), data, null);
+        engine.rebuild();
+        assertThat(engine.status().lang()).isEqualTo("de");
+        assertThat(engine.status().pagesLang()).isEqualTo("fr");
+    }
+
+    @Test
+    void aBrokenDataDirectoryIsWipedAndRebuilt() throws IOException {
+        engine.rebuild();
+        engine.close();
+        Files.write(data.resolve("graph.mv.db"), new byte[] {1, 2, 3, 4, 5, 6, 7, 8});
+
+        engine = Engine.open(wiki, OntologyTest.fixture(), data, null);
+
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(search("Datenbank")).first().isEqualTo("begriffe/norm.md");
+    }
+
+    @Test
+    void aSecondEngineOnTheSameDataDirectoryIsRefused() {
+        assertThatThrownBy(() -> Engine.open(wiki, OntologyTest.fixture(), data, null))
+                .isInstanceOf(Engine.Locked.class).hasMessageContaining(data.toString());
+    }
+}

@@ -111,6 +111,25 @@ class H2StoreTest {
     }
 
     @Test
+    void preparedGraphStaysInvisibleUntilActivated() {
+        store.prepare(graph("a.md", "---\ntype: concept\ntitle: A\n---\nText."));
+        assertThat(store.get("a.md")).isEmpty();
+        assertThat(store.stats().nodes()).isEqualTo(9);
+        store.activate();
+        assertThat(store.get("a.md")).isPresent();
+        assertThat(store.get("begriffe/norm.md")).isEmpty();
+        store.close();
+        store = H2Store.open(dataDir, ONTOLOGY);
+        assertThat(store.get("a.md")).isPresent();
+    }
+
+    @Test
+    void activateNeedsAPreparedGraph() {
+        assertThatThrownBy(() -> store.activate()).isInstanceOf(IllegalStateException.class);
+        assertThat(store.stats().nodes()).isEqualTo(9);
+    }
+
+    @Test
     void listStaysInsideAFolder() {
         assertThat(store.list("begriffe", 0, 10).items()).extracting(Entry::path).containsExactly(
                 "begriffe/besitz.md", "begriffe/eigentum.md", "begriffe/norm.md",

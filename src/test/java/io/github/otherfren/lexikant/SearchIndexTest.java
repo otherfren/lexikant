@@ -204,6 +204,25 @@ class SearchIndexTest {
     }
 
     @Test
+    void preparedIndexStaysInvisibleUntilCommitted() {
+        SearchIndex.Pending pending = index.prepare(graph("a.md", "---\ntitle: Neu\n---\nGanz neuer Inhalt."), "de");
+        assertThat(paths("Inhalt")).isEmpty();
+        assertThat(paths("Besitz")).isNotEmpty();
+        pending.commit();
+        assertThat(paths("Inhalt")).containsExactly("a.md");
+        assertThat(paths("Besitz")).isEmpty();
+    }
+
+    @Test
+    void rolledBackIndexKeepsTheOldContent() {
+        index.prepare(graph("a.md", "---\ntitle: Neu\n---\nGanz neuer Inhalt."), "de").rollback();
+        assertThat(paths("Inhalt")).isEmpty();
+        assertThat(paths("Besitz")).isNotEmpty();
+        index.rebuild(graph("b.md", "---\ntitle: B\n---\nZweiter Inhalt."), "de");
+        assertThat(paths("Inhalt")).containsExactly("b.md");
+    }
+
+    @Test
     void rebuildReplacesTheOldContent() {
         index.rebuild(graph("a.md", "---\ntitle: Neu\n---\nGanz neuer Inhalt."), "de");
         assertThat(paths("Eigentum")).isEmpty();

@@ -166,7 +166,39 @@ public final class SearchIndex implements AutoCloseable {
         }
     }
 
+    // a written index that searchers see only after commit()
+    public final class Pending {
+        private final IndexWriter writer;
+
+        private Pending(IndexWriter writer) {
+            this.writer = writer;
+        }
+
+        public void commit() {
+            try {
+                writer.commit();
+                writer.close();
+                manager.maybeRefreshBlocking();
+            } catch (IOException e) {
+                rollback();
+                throw new UncheckedIOException("index commit failed", e);
+            }
+        }
+
+        public void rollback() {
+            try {
+                writer.rollback();
+            } catch (IOException e) {
+                throw new UncheckedIOException("index rollback failed", e);
+            }
+        }
+    }
+
     public void rebuild(Graph graph, String lang) {
+        prepare(graph, lang).commit();
+    }
+
+    public Pending prepare(Graph graph, String lang) {
         if (!"de".equals(lang) && !"en".equals(lang)) {
             throw new IllegalArgumentException("lang must be de or en: " + lang);
         }
@@ -174,20 +206,26 @@ public final class SearchIndex implements AutoCloseable {
         // without commitOnClose(false) a failed rebuild would commit its half index on close
         IndexWriterConfig config = new IndexWriterConfig(analyzer(lang, dictionary))
                 .setOpenMode(IndexWriterConfig.OpenMode.CREATE).setCommitOnClose(false);
+        IndexWriter w;
         try {
-            try (IndexWriter w = new IndexWriter(directory, config)) {
-                for (Node n : graph.nodes()) {
-                    List<Section> sections = n.sections().isEmpty() ? List.of(new Section(0, "", "")) : n.sections();
-                    for (Section s : sections) {
-                        w.addDocument(document(n, s, lang));
-                    }
-                }
-                w.setLiveCommitData(Map.of(LANG_KEY, lang, DICTIONARY_KEY, String.join("\n", dictionary)).entrySet());
-                w.commit();
-            }
-            manager.maybeRefreshBlocking();
+            w = new IndexWriter(directory, config);
         } catch (IOException e) {
             throw new UncheckedIOException("index rebuild failed", e);
+        }
+        Pending pending = new Pending(w);
+        try {
+            for (Node n : graph.nodes()) {
+                List<Section> sections = n.sections().isEmpty() ? List.of(new Section(0, "", "")) : n.sections();
+                for (Section s : sections) {
+                    w.addDocument(document(n, s, lang));
+                }
+            }
+            w.setLiveCommitData(Map.of(LANG_KEY, lang, DICTIONARY_KEY, String.join("\n", dictionary)).entrySet());
+            w.prepareCommit();
+            return pending;
+        } catch (IOException | RuntimeException e) {
+            pending.rollback();
+            throw e instanceof IOException io ? new UncheckedIOException("index rebuild failed", io) : (RuntimeException) e;
         }
     }
 

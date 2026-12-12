@@ -113,6 +113,7 @@ public final class H2Store implements AutoCloseable {
     private final Ontology ontology;
     private final Set<String> symmetric = new HashSet<>();
     private String active;
+    private boolean prepared;
 
     private H2Store(Connection conn, Ontology ontology, String active) {
         this.conn = conn;
@@ -164,31 +165,55 @@ public final class H2Store implements AutoCloseable {
         }
     }
 
-    // Fills the inactive schema and flips the pointer in one commit; DELETE of the old rows instead
-    // would keep them in H2's undo log and more than double the file per rebuild.
     public synchronized void replace(Graph graph) {
-        String target = GENERATIONS.get(1 - GENERATIONS.indexOf(active));
+        prepare(graph);
+        activate();
+    }
+
+    // Fills the inactive schema; readers keep the active one until activate(). DELETE of the old rows
+    // instead would keep them in H2's undo log and more than double the file per rebuild.
+    public synchronized void prepare(Graph graph) {
+        String target = inactive();
+        prepared = false;
         try (Statement s = conn.createStatement()) {
             truncate(s, target);
             s.execute("SET SCHEMA " + target);
             conn.setAutoCommit(false);
             try {
                 insert(graph);
-                s.executeUpdate("UPDATE PUBLIC.meta SET active = '" + target + "'");
                 conn.commit();
             } catch (SQLException | RuntimeException e) {
                 conn.rollback();
-                s.execute("SET SCHEMA " + active);
                 throw e;
             } finally {
                 conn.setAutoCommit(true);
+                s.execute("SET SCHEMA " + active);
             }
-            String old = active;
-            active = target;
-            truncate(s, old);
+            prepared = true;
         } catch (SQLException e) {
             throw new StoreException("replace failed", e);
         }
+    }
+
+    public synchronized void activate() {
+        if (!prepared) {
+            throw new IllegalStateException("nothing prepared");
+        }
+        String target = inactive();
+        try (Statement s = conn.createStatement()) {
+            s.executeUpdate("UPDATE PUBLIC.meta SET active = '" + target + "'");
+            s.execute("SET SCHEMA " + target);
+            String old = active;
+            active = target;
+            prepared = false;
+            truncate(s, old);
+        } catch (SQLException e) {
+            throw new StoreException("activate failed", e);
+        }
+    }
+
+    private String inactive() {
+        return GENERATIONS.get(1 - GENERATIONS.indexOf(active));
     }
 
     private static void truncate(Statement s, String schema) throws SQLException {
