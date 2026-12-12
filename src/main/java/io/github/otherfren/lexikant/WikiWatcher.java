@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 package io.github.otherfren.lexikant;
 
 import static java.nio.file.StandardWatchEventKinds.ENTRY_CREATE;

@@ -51,3 +51,7 @@ claude mcp add --transport http lexikant http://127.0.0.1:8765/mcp
 - `wiki_health`: ontology findings and index status
 
 There is no authentication: whoever reaches the port reads the wiki.
+
+## License
+
+GPL-3.0-or-later, see [COPYING](COPYING).
