@@ -65,7 +65,12 @@ lists in 68 front matter lines.
 H2 tables: `node`, `node_prop`, `name` (lookup keys), `section`, `edge`
 (src, dst, predicate, locator, section, header flag), `finding`.
 Traversal (neighbors, transitive closure) runs as breadth-first search over
-indexed `edge` lookups.
+indexed `edge` lookups. Aliases and tags keep their order in `node_list`.
+The tables exist twice (schemas `G0`, `G1`): a rebuild fills the inactive one
+and flips a pointer row in the same commit. Deleting all rows inside one
+transaction instead grew the sample's file past 400 MB in two rebuilds (H2
+keeps deleted rows in its undo log); with the swap, `COMPRESS` and
+`RETENTION_TIME=0` it stays near 150 MB.
 
 Lucene: one document per `##` section, `summary` prepended as the sample
 ontology's RAG rule asks. Text fields per language; German uses lowercase,
@@ -76,6 +81,11 @@ it accepts a word only if dictionary words cover it completely. Lucene's
 `DictionaryCompoundWordTokenFilter` emits every dictionary substring, which
 with a corpus-derived dictionary is mostly noise. Name fields (title, aliases) are
 indexed in both languages and weighted higher.
+Only the index side splits compounds: a split query word would match every
+page containing one of its parts. Each query word scores by its best field
+(`DisjunctionMaxQuery`, tie breaker 0.1), since title, title_alt and
+title_parts hold the same name. The dictionary and language are stored in
+the Lucene commit's user data, atomic with the index.
 
 A rebuild replaces both stores under a write lock; queries hold a read lock.
 
