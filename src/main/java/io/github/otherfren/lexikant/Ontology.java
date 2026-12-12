@@ -133,7 +133,8 @@ public final class Ontology {
         }
         String plainLink = m.get("plain_link") == null ? "links_to" : String.valueOf(m.get("plain_link"));
 
-        return new Ontology(Map.copyOf(types), Map.copyOf(predicates), Map.copyOf(enums), List.copyOf(required),
+        return new Ontology(Collections.unmodifiableMap(types), Collections.unmodifiableMap(predicates),
+                Collections.unmodifiableMap(enums), List.copyOf(required),
                 strings(m.get("properties"), "properties"), plainLink, linkKeys);
     }
 
