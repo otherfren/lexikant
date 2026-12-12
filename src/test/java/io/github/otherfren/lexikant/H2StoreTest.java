@@ -363,6 +363,8 @@ class H2StoreTest {
         assertThat(dangling.total()).isEqualTo(3);
         assertThat(dangling.items()).hasSize(2);
         assertThat(dangling.items().get(0)).isEqualTo(new FindingItem("a.md", "links_to -> X"));
+        assertThat(store.findings("dangling_link", 1, 5)).containsExactly(new FindingGroup("dangling_link", 3,
+                List.of(new FindingItem("a.md", "links_to -> Y"), new FindingItem("a.md", "links_to -> Z"))));
         assertThat(store.findings("orphan", 10)).containsExactly(
                 new FindingGroup("orphan", 1, List.of(new FindingItem("b.md", ""))));
         assertThat(store.findings("nothing", 10)).isEmpty();

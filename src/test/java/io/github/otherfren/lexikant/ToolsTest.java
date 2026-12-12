@@ -292,6 +292,49 @@ class ToolsTest {
         assertThat(items(onlyOrphans, "findings")).isEmpty();
     }
 
+    @SuppressWarnings("unchecked")
+    private List<Object> healthPages(String kind, String list, int limit) {
+        List<Object> all = new java.util.ArrayList<>();
+        Object cursor = null;
+        do {
+            Map<String, Object> args = new java.util.HashMap<>(Map.of("kind", kind, "limit", limit));
+            if (cursor != null) {
+                args.put("cursor", cursor);
+            }
+            Map<String, Object> r = tools.call("wiki_health", args);
+            List<Object> page = (List<Object>) (list.equals("findings")
+                    ? items(r, "findings").stream().flatMap(f -> ((List<Object>) f.get("items")).stream()).toList()
+                    : r.get(list));
+            assertThat(page).hasSizeLessThanOrEqualTo(limit).isNotEmpty();
+            all.addAll(page);
+            cursor = r.get("next_cursor");
+        } while (cursor != null);
+        return all;
+    }
+
+    @Test
+    void healthPagesThroughOneKindWithACursor() throws IOException {
+        for (int i = 0; i < 5; i++) {
+            Files.writeString(wiki.resolve("begriffe/neu" + i + ".md"),
+                    "---\ntitle: Neu" + i + "\ntype: concept\n---\n[[Fehlt" + i + "]]");
+        }
+        engine.rebuild();
+
+        Map<String, Object> first = tools.call("wiki_health", Map.of("kind", "orphan", "limit", 2));
+        assertThat(first).containsEntry("orphans_total", 5).containsEntry("next_cursor", 2);
+        assertThat(healthPages("orphan", "orphans", 2)).hasSize(5).doesNotHaveDuplicates();
+        assertThat(healthPages("dangling_link", "dangling", 2)).hasSize(5).doesNotHaveDuplicates();
+        assertThat(healthPages("missing_required", "findings", 10)).hasSize(25).doesNotHaveDuplicates();
+        Map<String, Object> last = tools.call("wiki_health", Map.of("kind", "missing_required", "limit", 10, "cursor", 20));
+        assertThat(items(items(last, "findings").get(0), "items")).hasSize(5);
+        assertThat(last).containsEntry("next_cursor", null);
+
+        assertThat(tools.call("wiki_health", Map.of("kind", "nothing", "cursor", 3))).containsEntry("next_cursor", null);
+        assertThat(tools.call("wiki_health", Map.of())).doesNotContainKey("next_cursor");
+        assertThatThrownBy(() -> tools.call("wiki_health", Map.of("cursor", 2)))
+                .isInstanceOf(Tools.Failure.class).hasMessage("cursor: needs a kind");
+    }
+
     @Test
     void readToolsSayIndexBuildingBeforeTheFirstBuild() throws IOException {
         engine.close();

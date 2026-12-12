@@ -129,12 +129,14 @@ public final class Tools {
                         Ontology findings. `dangling`: link targets no page carries, with the pages linking them; \
                         `orphans`: pages nothing links to; `findings`: every other kind (undeclared_type, \
                         missing_required, ambiguous_link, ...) with `total` and items. `kind` narrows to one kind \
-                        (dangling_link, orphan, ...), `limit` caps each list (1-500, default 100). `status`: index \
+                        (dangling_link, orphan, ...), `limit` caps each list (1-500, default 100). With `kind`, page \
+                        on with `cursor` (the reply's next_cursor, null at the end). `status`: index \
                         state, counts, language, last build and its error, what file watching misses, and why a changed \
                         ontology file was refused (`ontology_error`).""",
                         schema(Map.of(
                                 "limit", prop("integer", "how many of each list, 1-500 (default 100)"),
-                                "kind", prop("string", "only this finding kind")), List.of()),
+                                "kind", prop("string", "only this finding kind"),
+                                "cursor", prop("integer", "with kind: continue after this many items")), List.of()),
                         this::health));
     }
 
@@ -304,6 +306,11 @@ public final class Tools {
     Map<String, Object> health(Map<String, Object> a) {
         int limit = clamp(integer(a, "limit"), DEFAULT_LIMIT, MAX_LIMIT);
         String kind = blankToNull(str(a, "kind"));
+        Integer cursor = integer(a, "cursor");
+        if (cursor != null && kind == null) {
+            throw new Failure("cursor: needs a kind");
+        }
+        int offset = cursor == null ? 0 : Math.max(0, cursor);
         Map<String, Object> out = building(() -> engine.read(s -> {
             List<Map<String, Object>> dangling = new ArrayList<>();
             int danglingTotal = 0;
@@ -323,6 +330,7 @@ public final class Tools {
                 byName.entrySet().stream()
                         .sorted(Map.Entry.<String, List<String>>comparingByValue((x, y) -> y.size() - x.size())
                                 .thenComparing(Map.Entry.comparingByKey()))
+                        .skip(offset)
                         .limit(limit)
                         .forEach(e -> dangling.add(row("name", e.getKey(),
                                 "from", List.copyOf(e.getValue().subList(0, Math.min(limit, e.getValue().size()))),
@@ -331,26 +339,37 @@ public final class Tools {
             List<String> orphans = new ArrayList<>();
             int orphansTotal = 0;
             if (kind == null || kind.equals(ORPHAN)) {
-                for (FindingGroup g : s.store().findings(ORPHAN, limit)) {
+                for (FindingGroup g : s.store().findings(ORPHAN, offset, limit)) {
                     orphansTotal = g.total();
                     g.items().forEach(i -> orphans.add(i.path()));
                 }
             }
             List<Map<String, Object>> findings = new ArrayList<>();
+            int kindTotal = kind == null ? 0 : kind.equals(DANGLING) ? danglingTotal : orphansTotal;
+            int returned = kind == null ? 0 : kind.equals(DANGLING) ? dangling.size() : orphans.size();
             if (kind == null || !(kind.equals(DANGLING) || kind.equals(ORPHAN))) {
-                for (FindingGroup g : s.store().findings(kind, limit)) {
+                for (FindingGroup g : s.store().findings(kind, offset, limit)) {
                     if (g.kind().equals(DANGLING) || g.kind().equals(ORPHAN)) {
                         continue;
                     }
                     List<Map<String, Object>> items = new ArrayList<>();
                     g.items().forEach(i -> items.add(row("path", i.path(), "detail", i.detail())));
                     findings.add(row("kind", g.kind(), "total", g.total(), "items", items));
+                    kindTotal = g.total();
+                    returned = items.size();
                 }
             }
-            return reply("wiki_health", "dangling", dangling, "dangling_total", danglingTotal, "orphans", orphans,
-                    "orphans_total", orphansTotal, "findings", findings, "index_building", false);
+            Map<String, Object> r = reply("wiki_health", "dangling", dangling, "dangling_total", danglingTotal,
+                    "orphans", orphans, "orphans_total", orphansTotal, "findings", findings, "index_building", false);
+            if (kind != null) {
+                r.put("next_cursor", offset + returned < kindTotal ? offset + returned : null);
+            }
+            return r;
         }), () -> reply("wiki_health", "dangling", List.of(), "dangling_total", 0, "orphans", List.of(),
                 "orphans_total", 0, "findings", List.of(), "index_building", true));
+        if (kind != null) {
+            out.putIfAbsent("next_cursor", null);
+        }
         out.put("status", status(engine.status()));
         return out;
     }

@@ -621,6 +621,11 @@ public final class H2Store implements AutoCloseable {
     }
 
     public synchronized List<FindingGroup> findings(String kind, int limit) {
+        return findings(kind, 0, limit);
+    }
+
+    // offset and limit apply to each kind's items; total counts them all
+    public synchronized List<FindingGroup> findings(String kind, int offset, int limit) {
         try {
             Map<String, Integer> totals = new LinkedHashMap<>();
             try (ResultSet rs = kind == null
@@ -634,7 +639,7 @@ public final class H2Store implements AutoCloseable {
             for (var t : totals.entrySet()) {
                 List<FindingItem> items = new ArrayList<>();
                 try (ResultSet rs = query("SELECT path, detail FROM finding WHERE kind = ? ORDER BY ord"
-                        + " FETCH FIRST ? ROWS ONLY", t.getKey(), Math.max(0, limit))) {
+                        + " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY", t.getKey(), Math.max(0, offset), Math.max(0, limit))) {
                     while (rs.next()) {
                         items.add(new FindingItem(rs.getString(1), rs.getString(2)));
                     }

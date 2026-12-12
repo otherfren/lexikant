@@ -48,7 +48,7 @@ claude mcp add --transport http lexikant http://127.0.0.1:8765/mcp
 - `wiki_neighbors`: pages within one or two hops, or the transitive closure of one predicate
 - `wiki_resolve`: what a link name binds to, optionally under a `predicate`
 - `wiki_props`: front-matter keys and predicates in use, against the ontology
-- `wiki_health`: ontology findings and index status
+- `wiki_health`: ontology findings and index status; one `kind` pages with `cursor`
 
 There is no authentication: whoever reaches the port reads the wiki.
 
