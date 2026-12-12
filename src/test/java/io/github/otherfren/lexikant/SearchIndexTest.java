@@ -179,6 +179,15 @@ class SearchIndexTest {
     }
 
     @Test
+    void anImmenseTypeOrTagDoesNotBreakTheIndex() {
+        String huge = "x".repeat(40_000);
+        index.rebuild(graph("a.md", "---\ntitle: A\ntype: " + huge + "\ntags: [" + huge + ", kurz]\n---\nText.",
+                "b.md", "---\ntitle: B\ntype: concept\n---\nText."), "de");
+        assertThat(paths("Text")).containsExactlyInAnyOrder("a.md", "b.md");
+        assertThat(index.search("", new Filter(null, null, List.of("kurz"), null, null), 0, 10).hits()).hasSize(1);
+    }
+
+    @Test
     void pathsFilterRestrictsToTheSet() {
         Filter f = new Filter(null, null, null, null, Set.of("personen/rothbard.md", "begriffe/norm.md"));
         assertThat(paths(index.search("", f, 0, 50))).containsExactly("begriffe/norm.md", "personen/rothbard.md");

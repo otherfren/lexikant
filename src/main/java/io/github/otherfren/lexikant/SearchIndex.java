@@ -84,6 +84,8 @@ public final class SearchIndex implements AutoCloseable {
     static final int PER_PAGE = 2;
     static final int SNIPPET = 300;
     static final int MAX_PROP_VALUE = 64;
+    // Lucene refuses a whole document over one term above 32766 bytes
+    static final int MAX_KEYWORD = 1000;
     static final int MIN_WORD_COUNT = 3;
     static final float TIE_BREAKER = 0.1f;
 
@@ -91,6 +93,7 @@ public final class SearchIndex implements AutoCloseable {
     private static final String ORD = "ord";
     private static final String HEADING = "heading";
     private static final String TYPE = "type";
+    private static final String TYPE_KEY = "type_key";
     private static final String BODY = "body";
     private static final String TAG = "tag";
     private static final String PROP = "prop";
@@ -350,7 +353,7 @@ public final class SearchIndex implements AutoCloseable {
     private static List<Query> filters(Filter f) {
         List<Query> out = new ArrayList<>();
         if (f.type() != null && !f.type().isEmpty()) {
-            out.add(new TermQuery(new Term(TYPE, f.type())));
+            out.add(new TermQuery(new Term(TYPE_KEY, f.type())));
         }
         String folder = H2Store.folder(f.folder());
         if (!folder.isEmpty()) {
@@ -379,9 +382,12 @@ public final class SearchIndex implements AutoCloseable {
         d.add(new StoredField(ORD, s.ord()));
         d.add(new NumericDocValuesField(ORD, s.ord()));
         d.add(new StoredField(HEADING, s.heading()));
-        d.add(new StringField(TYPE, n.type(), Field.Store.YES));
+        d.add(new StoredField(TYPE, n.type()));
+        if (n.type().length() <= MAX_KEYWORD) {
+            d.add(new StringField(TYPE_KEY, n.type(), Field.Store.NO));
+        }
         d.add(new StoredField(BODY, s.text()));
-        n.tags().forEach(t -> d.add(new StringField(TAG, t, Field.Store.NO)));
+        n.tags().stream().filter(t -> t.length() <= MAX_KEYWORD).forEach(t -> d.add(new StringField(TAG, t, Field.Store.NO)));
         n.props().forEach((k, vs) -> vs.stream().filter(v -> v.length() <= MAX_PROP_VALUE)
                 .forEach(v -> d.add(new StringField(PROP, prop(k, v), Field.Store.NO))));
 
