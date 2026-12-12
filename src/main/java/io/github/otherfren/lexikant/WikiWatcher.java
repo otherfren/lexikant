@@ -108,7 +108,7 @@ public final class WikiWatcher implements AutoCloseable {
                 }
 
                 private FileVisitResult skip(Path dir, IOException e) {
-                    skipped.add(root.relativize(dir).toString());
+                    skipped.add(shown(dir));
                     if (firstError[0] == null) {
                         firstError[0] = Engine.oneLine(e);
                     }
@@ -116,7 +116,7 @@ public final class WikiWatcher implements AutoCloseable {
                 }
             });
         } catch (IOException e) {
-            skipped.add(root.relativize(start).toString());
+            skipped.add(shown(start));
             firstError[0] = Engine.oneLine(e);
         }
         if (skipped.isEmpty()) {
@@ -127,6 +127,10 @@ public final class WikiWatcher implements AutoCloseable {
         }
         LOG.warn("event=watch_incomplete skipped={} first={} error=\"{}\"", skipped.size(), skipped.get(0), firstError[0]);
         onProblem.accept("not watching " + skipped.size() + " directories, first " + skipped.get(0) + ": " + firstError[0]);
+    }
+
+    private String shown(Path dir) {
+        return dir.equals(root) ? "." : root.relativize(dir).toString();
     }
 
     private void loop() {

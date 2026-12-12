@@ -142,7 +142,7 @@ class WikiWatcherTest {
         try {
             assumeFalse(Files.isReadable(closed), "running as root");
             start(calls::incrementAndGet);
-            assertThat(problem.get()).contains("zu");
+            assertThat(problem.get()).isEqualTo("not watching 1 directories, first zu: AccessDeniedException: " + closed);
             Files.writeString(wiki.resolve("begriffe/norm.md"), "# Norm neu");
             awaitCalls(1);
             assertThat(calls.get()).isEqualTo(1);
