@@ -270,8 +270,10 @@ class GraphBuilderTest {
                 page("m.md", "type: meta\ntitle: M\naliases: [x]\nsummary: s\nstatus: stub\nlang: de", ""));
         assertThat(findings(g, "undeclared_type")).containsExactly(new Finding("undeclared_type", "a.md", "gadget"));
         assertThat(findings(g, "missing_required")).filteredOn(f -> f.path().equals("b.md"))
-                .extracting(Finding::detail).containsExactlyInAnyOrder("aliases", "summary");
+                .extracting(Finding::detail).containsExactlyInAnyOrder("aliases (empty)", "summary (empty)");
         assertThat(findings(g, "missing_required")).filteredOn(f -> f.path().equals("m.md")).isEmpty();
+        assertThat(findings(g, "missing_required")).filteredOn(f -> f.path().equals("a.md"))
+                .extracting(Finding::detail).contains("aliases", "summary");
         assertThat(findings(g, "undeclared_key")).filteredOn(f -> f.path().equals("b.md"))
                 .extracting(Finding::detail).containsExactlyInAnyOrder("birth", "born");
         assertThat(findings(g, "invalid_enum")).containsExactly(new Finding("invalid_enum", "b.md", "status=final"));
@@ -285,12 +287,12 @@ class GraphBuilderTest {
                 concept("c2.md", "C2", ""));
         assertThat(g.edges()).hasSize(4);
         assertThat(findings(g, "from_violation")).containsExactly(
-                new Finding("from_violation", "personen/p.md", "presupposes: person -> concept"));
+                new Finding("from_violation", "personen/p.md", "presupposes -> C (person -> concept)"));
         assertThat(findings(g, "same_type_violation")).containsExactly(
-                new Finding("same_type_violation", "personen/p.md", "is_a: person -> concept"));
+                new Finding("same_type_violation", "personen/p.md", "is_a -> C (person -> concept)"));
         assertThat(findings(g, "to_violation")).containsExactlyInAnyOrder(
-                new Finding("to_violation", "c.md", "held_by: concept -> concept"),
-                new Finding("to_violation", "c.md", "topic: concept -> concept"));
+                new Finding("to_violation", "c.md", "held_by -> C2 (concept -> concept)"),
+                new Finding("to_violation", "c.md", "topic -> C2 (concept -> concept)"));
     }
 
     @Test

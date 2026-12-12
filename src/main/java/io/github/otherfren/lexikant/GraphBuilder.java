@@ -130,7 +130,7 @@ public final class GraphBuilder {
         }
         Node dst = nodes.get(r.path());
         if (p != null) {
-            String detail = predicate + ": " + src.type() + " -> " + dst.type();
+            String detail = predicate + " -> " + target + " (" + src.type() + " -> " + dst.type() + ")";
             if (!p.from().isEmpty() && !p.from().contains(src.type())) {
                 finding("from_violation", src.path(), detail);
             }
@@ -158,7 +158,7 @@ public final class GraphBuilder {
         }
         for (String key : ontology.requiredFor(type)) {
             if (leaves(fm.get(key)).isEmpty()) {
-                finding("missing_required", n.path(), key);
+                finding("missing_required", n.path(), fm.containsKey(key) ? key + " (empty)" : key);
             }
         }
         for (String key : fm.keySet()) {
