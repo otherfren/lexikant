@@ -187,6 +187,23 @@ public final class GraphBuilder {
                 .forEach(n -> finding("duplicate_title", n.path(), n.title()));
         byStem.values().stream().filter(l -> l.size() > 1).flatMap(List::stream)
                 .forEach(n -> finding("duplicate_stem", n.path(), n.stem()));
+
+        // name -> page -> whether the name is that page's title; title pairs are duplicate_title already
+        Map<String, Map<String, Boolean>> byName = new LinkedHashMap<>();
+        for (Node n : nodes.values()) {
+            byName.computeIfAbsent(LinkResolver.normalize(n.title()), k -> new LinkedHashMap<>()).put(n.path(), true);
+            for (String a : n.aliases()) {
+                String k = LinkResolver.normalize(a);
+                if (!k.isEmpty()) {
+                    byName.computeIfAbsent(k, x -> new LinkedHashMap<>()).putIfAbsent(n.path(), false);
+                }
+            }
+        }
+        byName.forEach((name, carriers) -> carriers.forEach((path, title) -> {
+            if (carriers.entrySet().stream().anyMatch(o -> !o.getKey().equals(path) && !(title && o.getValue()))) {
+                finding("duplicate_name", path, name);
+            }
+        }));
     }
 
     private void orphans() {

@@ -225,6 +225,28 @@ class ToolsTest {
     }
 
     @Test
+    void resolveUnderAPredicateNarrowsLikeTheGraphAndSaysSo() throws IOException {
+        Files.writeString(wiki.resolve("begriffe/rothbard-institut.md"),
+                "---\ntype: concept\ntitle: Rothbard-Institut\naliases: [Rothbard]\n---\n");
+        engine.rebuild();
+
+        Map<String, Object> plain = tools.call("wiki_resolve", Map.of("name", "Rothbard"));
+        assertThat(plain.get("exact")).isNull();
+        assertThat(items(plain, "candidates")).hasSize(2);
+        assertThat(plain).doesNotContainKeys("predicate", "narrowed");
+
+        Map<String, Object> typed = tools.call("wiki_resolve", Map.of("name", "Rothbard", "predicate", "held_by"));
+        assertThat(typed).containsEntry("exact", "personen/rothbard.md").containsEntry("predicate", "held_by")
+                .containsEntry("narrowed", true);
+        assertThat(items(typed, "candidates")).hasSize(2);
+
+        assertThat(tools.call("wiki_resolve", Map.of("name", "Property", "predicate", "held_by")))
+                .containsEntry("exact", "begriffe/eigentum.md").containsEntry("narrowed", false);
+        assertThat(tools.call("wiki_resolve", Map.of("name", "Rothbard", "predicate", "is_a")))
+                .containsEntry("exact", null).containsEntry("narrowed", false);
+    }
+
+    @Test
     void propsListKeysAndPredicatesInUse() {
         Map<String, Object> r = tools.call("wiki_props", Map.of());
         assertThat(r).containsEntry("reply", "wiki_props");

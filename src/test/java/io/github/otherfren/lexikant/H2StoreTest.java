@@ -322,6 +322,11 @@ class H2StoreTest {
         assertThat(r.candidates()).containsExactly(
                 new Candidate("personen/mises.md", "Ludwig von Mises", "person", "alias"),
                 new Candidate("schulen/mises.md", "Mises-Institut", "concept", "alias"));
+        assertThat(store.resolve("Mises", "held_by")).isEqualTo(new Resolved("personen/mises.md", r.candidates(), true));
+        assertThat(store.resolve("Mises", "is_a")).isEqualTo(new Resolved(null, r.candidates(), false));
+        assertThat(store.resolve("Mises", "undeclared")).isEqualTo(new Resolved(null, r.candidates(), false));
+        assertThat(store.resolve("Ludwig von Mises", "held_by")).isEqualTo(new Resolved("personen/mises.md",
+                List.of(new Candidate("personen/mises.md", "Ludwig von Mises", "person", "title")), false));
     }
 
     @Test

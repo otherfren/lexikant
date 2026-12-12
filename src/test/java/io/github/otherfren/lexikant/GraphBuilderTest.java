@@ -311,6 +311,32 @@ class GraphBuilderTest {
     }
 
     @Test
+    void namesThatAnotherPageCarriesAreReportedPerPageExceptTitlePairs() {
+        Graph g = build(
+                page("personen/mises.md", "type: person\ntitle: Ludwig von Mises\naliases: [Mises]", ""),
+                page("schulen/mises.md", "type: concept\ntitle: Mises-Institut\naliases: [Mises, Institut, Mises]", ""),
+                concept("x/institut.md", "Institut", ""),
+                concept("x/solo.md", "Solo", ""),
+                concept("y/solo.md", "Solo", ""),
+                concept("x/eigentum.md", "Eigentum", ""),
+                concept("y/eigentum.md", "Eigentum", ""),
+                page("z/a.md", "type: concept\ntitle: A\naliases: [Eigentum, A]", ""),
+                concept("x/gruendung.md", "Gründung Neu", ""),
+                page("y/b.md", "type: concept\ntitle: B\naliases: [\"Gru\u0308ndung  Neu\"]", ""));
+        assertThat(findings(g, "duplicate_name")).containsExactlyInAnyOrder(
+                new Finding("duplicate_name", "personen/mises.md", "Mises"),
+                new Finding("duplicate_name", "schulen/mises.md", "Mises"),
+                new Finding("duplicate_name", "schulen/mises.md", "Institut"),
+                new Finding("duplicate_name", "x/institut.md", "Institut"),
+                new Finding("duplicate_name", "x/eigentum.md", "Eigentum"),
+                new Finding("duplicate_name", "y/eigentum.md", "Eigentum"),
+                new Finding("duplicate_name", "z/a.md", "Eigentum"),
+                new Finding("duplicate_name", "x/gruendung.md", "Gründung Neu"),
+                new Finding("duplicate_name", "y/b.md", "Gründung Neu"));
+        assertThat(findings(g, "duplicate_title")).extracting(Finding::detail).containsOnly("Solo", "Eigentum");
+    }
+
+    @Test
     void orphansAreNodesWithoutIncomingEdges() {
         Graph g = build(
                 concept("a.md", "A", "[[B]] [[contrasts_with::C]] [[startpunkt::D]]"),

@@ -3,11 +3,13 @@ package io.github.otherfren.lexikant;
 
 import io.github.otherfren.lexikant.Model.Node;
 import java.text.Normalizer;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 public final class LinkResolver {
 
@@ -57,11 +59,15 @@ public final class LinkResolver {
             if (hits.size() == 1) {
                 return new Resolution(hits.iterator().next(), candidates);
             }
-            List<String> narrowed = toTypes.isEmpty() ? List.of()
-                    : hits.stream().filter(p -> toTypes.contains(typeOf.get(p))).toList();
-            return new Resolution(narrowed.size() == 1 ? narrowed.get(0) : null, candidates);
+            return new Resolution(narrow(hits, typeOf::get, toTypes), candidates);
         }
         return new Resolution(null, List.of());
+    }
+
+    // the one hit whose type toTypes allows, else null
+    static <T> T narrow(Collection<T> hits, Function<T, String> type, Set<String> toTypes) {
+        List<T> allowed = hits.stream().filter(h -> toTypes.contains(type.apply(h))).toList();
+        return allowed.size() == 1 ? allowed.get(0) : null;
     }
 
     private void add(String key, String name, String path) {

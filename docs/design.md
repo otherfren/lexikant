@@ -51,7 +51,9 @@ lists in 68 front matter lines.
 3. Node id is the wiki-relative path including `.md`, as in moltrepublic.
 4. Resolve link targets by the ontology's `link_keys`. Several candidates:
    narrow by the predicate's `to` types; still several: no edge, finding
-   `ambiguous_link`. None: finding `dangling_link`.
+   `ambiguous_link`. None: finding `dangling_link`. Names must be unique, so a
+   narrowed binding still shows: as `duplicate_name`, and in `wiki_resolve`
+   given the `predicate`.
 5. Front matter key that is a declared predicate becomes edges; other keys
    become node properties.
 6. Symmetric predicates are stored once. Navigation predicates are dropped.
@@ -59,7 +61,8 @@ lists in 68 front matter lines.
 7. Findings: undeclared type, predicate, key or enum value; missing required
    key (`(empty)` when present without a value); `from`/`to`/`same_type`
    violation, naming the link target; dangling and ambiguous link; duplicate
-   title or stem; orphan (no incoming edge, a symmetric edge counts for both
+   title or stem; duplicate name (a title or alias another page also carries,
+   compared as the resolver does, title pairs left to duplicate title); orphan (no incoming edge, a symmetric edge counts for both
    ends, pages of type `meta` are exempt); broken front matter (also YAML
    whose aliases expand past 10000 values).
 
@@ -111,7 +114,7 @@ Arguments and reply keys follow moltrepublic where the tool exists there.
 | `wiki_list` | Pages under a folder prefix, paged. |
 | `wiki_links` | One page's edges, `direction`, `predicate`, with locator and header flag. |
 | `wiki_neighbors` | Pages within `depth` hops, or the transitive closure of one predicate. |
-| `wiki_resolve` | What a name binds to, and the candidates. |
+| `wiki_resolve` | What a name binds to, and the candidates; with `predicate`, as a typed link under it, marked when narrowed. |
 | `wiki_props` | Keys and predicates in use, with counts, next to what the ontology declares. |
 | `wiki_health` | Findings per kind with totals, plus index state. |
 

@@ -60,7 +60,12 @@ public final class H2Store implements AutoCloseable {
 
     public record Candidate(String path, String title, String type, String key) {}
 
-    public record Resolved(String path, List<Candidate> candidates) {}
+    // narrowed: path is the one candidate of the predicate's to types among several
+    public record Resolved(String path, List<Candidate> candidates, boolean narrowed) {
+        public Resolved(String path, List<Candidate> candidates) {
+            this(path, candidates, false);
+        }
+    }
 
     // values is null when the key has more than MAX_VALUES distinct values
     public record KeyUse(String key, int pages, int distinct, Map<String, Integer> values, boolean declared) {}
@@ -539,6 +544,13 @@ public final class H2Store implements AutoCloseable {
     }
 
     public synchronized Resolved resolve(String name) {
+        return resolve(name, null);
+    }
+
+    // with a predicate, several candidates narrow by its to types as the graph builder does
+    public synchronized Resolved resolve(String name, String predicate) {
+        Predicate p = predicate == null ? null : ontology.predicates().get(predicate);
+        Set<String> toTypes = p == null ? Set.of() : p.to();
         String n = LinkResolver.normalize(name);
         try {
             List<Candidate> byPath = candidates(n, "path");
@@ -547,8 +559,12 @@ public final class H2Store implements AutoCloseable {
             }
             for (String key : ontology.linkKeys()) {
                 List<Candidate> hits = candidates(n, key);
+                if (hits.size() == 1) {
+                    return new Resolved(hits.get(0).path(), hits);
+                }
                 if (!hits.isEmpty()) {
-                    return new Resolved(hits.size() == 1 ? hits.get(0).path() : null, hits);
+                    Candidate narrowed = LinkResolver.narrow(hits, Candidate::type, toTypes);
+                    return new Resolved(narrowed == null ? null : narrowed.path(), hits, narrowed != null);
                 }
             }
             return new Resolved(null, List.of());

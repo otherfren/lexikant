@@ -112,8 +112,12 @@ public final class Tools {
                 new Def("wiki_resolve", """
                         What `[[name]]` binds to under this wiki's link rules. `exact` is the bound page or null; \
                         `candidates` lists every page the name could mean, `via` saying how it matched (path, \
-                        title, alias, stem). Candidates without `exact` mean the name is ambiguous.""",
-                        schema(Map.of("name", prop("string", "the name as written inside the brackets")), List.of("name")),
+                        title, alias, stem). Candidates without `exact` mean the name is ambiguous. With `predicate`, \
+                        binds as a link under it would: several candidates narrow to the one of its `to` types, and \
+                        `narrowed` says the binding came from that.""",
+                        schema(Map.of(
+                                "name", prop("string", "the name as written inside the brackets"),
+                                "predicate", prop("string", "bind as a typed link under this predicate")), List.of("name")),
                         this::resolve),
                 new Def("wiki_props", """
                         Front-matter keys in use: page count and values with counts (`values` empty when there are \
@@ -258,13 +262,24 @@ public final class Tools {
 
     Map<String, Object> resolve(Map<String, Object> a) {
         String name = required(a, "name");
-        return building(() -> engine.read(s -> {
-            H2Store.Resolved r = s.store().resolve(name);
+        String predicate = blankToNull(str(a, "predicate"));
+        Map<String, Object> out = building(() -> engine.read(s -> {
+            H2Store.Resolved r = s.store().resolve(name, predicate);
             List<Map<String, Object>> candidates = new ArrayList<>();
             r.candidates().forEach(c -> candidates.add(row("path", c.path(), "via", c.key(), "title", c.title(),
                     "type", c.type())));
-            return reply("wiki_resolve", "name", name, "exact", r.path(), "candidates", candidates, "index_building", false);
+            Map<String, Object> m = reply("wiki_resolve", "name", name, "exact", r.path(), "candidates", candidates,
+                    "index_building", false);
+            if (predicate != null) {
+                m.put("narrowed", r.narrowed());
+            }
+            return m;
         }), () -> reply("wiki_resolve", "name", name, "exact", null, "candidates", List.of(), "index_building", true));
+        if (predicate != null) {
+            out.put("predicate", predicate);
+            out.putIfAbsent("narrowed", false);
+        }
+        return out;
     }
 
     Map<String, Object> props(Map<String, Object> a) {

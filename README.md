@@ -46,7 +46,7 @@ claude mcp add --transport http lexikant http://127.0.0.1:8765/mcp
 - `wiki_list`: pages under a folder
 - `wiki_links`: one page's typed edges
 - `wiki_neighbors`: pages within one or two hops, or the transitive closure of one predicate
-- `wiki_resolve`: what a link name binds to
+- `wiki_resolve`: what a link name binds to, optionally under a `predicate`
 - `wiki_props`: front-matter keys and predicates in use, against the ontology
 - `wiki_health`: ontology findings and index status
 
