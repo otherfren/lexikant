@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 // Readers share one connection under this monitor; prepare() fills the inactive schema on its own connection.
 public final class H2Store implements AutoCloseable {
@@ -113,8 +114,11 @@ public final class H2Store implements AutoCloseable {
     private final Connection conn;
     private final Connection build;
     private final Object buildLock = new Object();
-    private final Ontology ontology;
-    private final Set<String> symmetric = new HashSet<>();
+    // switched with the generation: resolve and props answer by the ontology the active graph was built with
+    private volatile Ontology ontology;
+    private volatile Set<String> symmetric;
+    private Ontology preparedOntology;
+    private Ontology previousOntology;
     private String active;
     // the generation activate() replaced, kept intact until the next prepare() so revert() can return to it
     private String previous;
@@ -124,9 +128,14 @@ public final class H2Store implements AutoCloseable {
     private H2Store(Connection conn, Connection build, Ontology ontology, String active) {
         this.conn = conn;
         this.build = build;
-        this.ontology = ontology;
         this.active = active;
-        ontology.predicates().values().stream().filter(Predicate::symmetric).map(Predicate::name).forEach(symmetric::add);
+        use(ontology);
+    }
+
+    private void use(Ontology o) {
+        ontology = o;
+        symmetric = o.predicates().values().stream().filter(Predicate::symmetric).map(Predicate::name)
+                .collect(Collectors.toUnmodifiableSet());
     }
 
     public static H2Store open(Path dataDir, Ontology ontology) {
@@ -195,6 +204,10 @@ public final class H2Store implements AutoCloseable {
     // Fills the inactive schema; readers keep the active one until activate(). DELETE of the old rows
     // instead would keep them in H2's undo log and more than double the file per rebuild.
     public void prepare(Graph graph) {
+        prepare(graph, ontology);
+    }
+
+    public void prepare(Graph graph, Ontology graphOntology) {
         synchronized (buildLock) {
             String target = inactive();
             prepared = false;
@@ -214,6 +227,7 @@ public final class H2Store implements AutoCloseable {
                     build.setAutoCommit(true);
                 }
                 prepared = true;
+                preparedOntology = graphOntology;
             } catch (SQLException e) {
                 throw new StoreException("replace failed", e);
             }
@@ -226,8 +240,10 @@ public final class H2Store implements AutoCloseable {
                 throw new IllegalStateException("nothing prepared");
             }
             String old = active;
-            point(inactive());
+            Ontology oldOntology = ontology;
+            point(inactive(), preparedOntology);
             previous = old;
+            previousOntology = oldOntology;
             prepared = false;
         }
     }
@@ -237,18 +253,19 @@ public final class H2Store implements AutoCloseable {
             if (previous == null) {
                 throw new IllegalStateException("nothing to revert");
             }
-            point(previous);
+            point(previous, previousOntology);
             previous = null;
         }
     }
 
-    private synchronized void point(String target) {
+    private synchronized void point(String target, Ontology o) {
         try (PreparedStatement ps = conn.prepareStatement("UPDATE PUBLIC.meta SET active = ?");
              Statement s = conn.createStatement()) {
             ps.setString(1, target);
             ps.executeUpdate();
             s.execute("SET SCHEMA " + target);
             active = target;
+            use(o);
         } catch (SQLException e) {
             throw new StoreException("cannot switch generation", e);
         }

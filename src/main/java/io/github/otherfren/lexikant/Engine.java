@@ -39,15 +39,15 @@ public final class Engine implements AutoCloseable {
 
     public record Stores(H2Store store, SearchIndex index) {}
 
-    // state: building, ready, or failed when no build has succeeded yet; watchError: what file watching misses
+    // state: building, ready, or failed when no build has succeeded yet; watchError: what file watching misses;
+    // ontologyError: why the ontology file was last refused, null once a valid one is loaded
     public record Status(String state, int pages, int edges, int findings, String lang, String pagesLang,
-                         Instant builtAt, long buildMs, String error, String watchError) {}
+                         Instant builtAt, long buildMs, String error, String watchError, String ontologyError) {}
 
     private static final Logger LOG = LoggerFactory.getLogger(Engine.class);
     private static final String LOCK_FILE = "lock";
 
     private final Path wikiDir;
-    private final Ontology ontology;
     private final Path dataDir;
     private final String langOverride;
     private final FileChannel lockChannel;
@@ -62,13 +62,18 @@ public final class Engine implements AutoCloseable {
     private boolean closed;
     private volatile boolean closing;
     private volatile boolean building = true;
-    private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null, null);
+    private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null, null, null);
     private volatile String watchError = "not started";
+    // served: the ontology of the swapped-in state; next: the latest valid file, used by the next rebuild
+    private volatile Ontology served;
+    private volatile Ontology next;
+    private volatile String ontologyError;
 
     private Engine(Path wikiDir, Ontology ontology, Path dataDir, String langOverride, FileChannel lockChannel,
                    Stores stores) {
         this.wikiDir = wikiDir;
-        this.ontology = ontology;
+        this.served = ontology;
+        this.next = ontology;
         this.dataDir = dataDir;
         this.langOverride = langOverride;
         this.lockChannel = lockChannel;
@@ -150,7 +155,7 @@ public final class Engine implements AutoCloseable {
     }
 
     public Ontology ontology() {
-        return ontology;
+        return served;
     }
 
     public boolean closing() {
@@ -161,7 +166,21 @@ public final class Engine implements AutoCloseable {
         Status s = last;
         String state = building ? "building" : serving ? "ready" : "failed";
         return new Status(state, s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(), s.buildMs(),
-                s.error(), watchError);
+                s.error(), watchError, ontologyError);
+    }
+
+    // An invalid or missing file keeps the previous ontology; true when the next rebuild uses the new one.
+    public boolean loadOntology(Path file) {
+        try {
+            next = Ontology.load(file);
+        } catch (Ontology.Invalid e) {
+            ontologyError = e.getMessage();
+            LOG.error("event=ontology_invalid file={} error=\"{}\" action=keep_previous", file, e.getMessage());
+            return false;
+        }
+        ontologyError = null;
+        LOG.info("event=ontology_loaded file={}", file);
+        return true;
     }
 
     public void watchProblem(String problem) {
@@ -188,15 +207,16 @@ public final class Engine implements AutoCloseable {
             }
             building = true;
             long start = System.nanoTime();
+            Ontology ontology = next;
             try {
                 Graph graph = GraphBuilder.build(VaultReader.read(wikiDir), ontology);
                 String pagesLang = pagesLang(graph.nodes());
                 String lang = langOverride != null ? langOverride
                         : "de".equals(pagesLang) || "en".equals(pagesLang) ? pagesLang : "de";
-                stores.store().prepare(graph);
+                stores.store().prepare(graph, ontology);
                 SearchIndex.Pending pending = stores.index().prepare(graph, lang);
                 try {
-                    swap(graph, pending);
+                    swap(graph, pending, ontology);
                 } catch (RuntimeException e) {
                     try {
                         pending.rollback();
@@ -207,7 +227,7 @@ public final class Engine implements AutoCloseable {
                 }
                 long ms = (System.nanoTime() - start) / 1_000_000;
                 last = new Status("ready", graph.nodes().size(), graph.edges().size(), graph.findings().size(), lang,
-                        pagesLang, Instant.now(), ms, null, null);
+                        pagesLang, Instant.now(), ms, null, null, null);
                 LOG.info("event=build pages={} edges={} findings={} lang={} ms={}", graph.nodes().size(),
                         graph.edges().size(), graph.findings().size(), lang, ms);
                 return true;
@@ -218,7 +238,7 @@ public final class Engine implements AutoCloseable {
                 }
                 Status s = last;
                 last = new Status(s.state(), s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(),
-                        s.buildMs(), oneLine(e), null);
+                        s.buildMs(), oneLine(e), null, null);
                 LOG.error("event=build_failed error=\"{}\"", oneLine(e));
                 return false;
             } finally {
@@ -228,7 +248,7 @@ public final class Engine implements AutoCloseable {
     }
 
     // A failed index commit flips the graph back, so both stores keep serving the old state.
-    private void swap(Graph graph, SearchIndex.Pending pending) {
+    private void swap(Graph graph, SearchIndex.Pending pending, Ontology ontology) {
         lock.writeLock().lock();
         try {
             beforeSwap.accept(graph);
@@ -245,6 +265,7 @@ public final class Engine implements AutoCloseable {
                 throw e;
             }
             serving = true;
+            served = ontology;
         } finally {
             lock.writeLock().unlock();
         }

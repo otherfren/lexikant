@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,11 +41,24 @@ public final class WikiWatcher implements AutoCloseable {
     private final WatchService service;
     private final Map<WatchKey, Path> dirs = new HashMap<>();
     private final Thread thread;
+    private final Path ontologyFile;
+    private final BooleanSupplier reloadOntology;
+    private WatchKey ontologyKey;
+    private boolean wikiChanged;
+    private boolean ontologyChanged;
 
-    // onProblem gets what the watcher cannot see, null once it sees everything again
     public WikiWatcher(Path root, Path excluded, Duration debounce, Runnable action, Consumer<String> onProblem)
             throws IOException {
+        this(root, excluded, null, debounce, action, () -> false, onProblem);
+    }
+
+    // onProblem gets what the watcher cannot see, null once it sees everything again. A change of ontologyFile
+    // calls reloadOntology first; the action follows if it returns true or the wiki changed too.
+    public WikiWatcher(Path root, Path excluded, Path ontologyFile, Duration debounce, Runnable action,
+                       BooleanSupplier reloadOntology, Consumer<String> onProblem) throws IOException {
         this.root = root.toAbsolutePath().normalize();
+        this.ontologyFile = ontologyFile == null ? null : ontologyFile.toAbsolutePath().normalize();
+        this.reloadOntology = reloadOntology;
         this.excluded = excluded == null ? null : excluded.toAbsolutePath().normalize();
         this.debounceNanos = debounce.toNanos();
         this.action = action;
@@ -57,6 +71,15 @@ public final class WikiWatcher implements AutoCloseable {
             throw e;
         }
         registerTree(this.root);
+        // the directory, not the file: editors replace the file by rename
+        if (this.ontologyFile != null) {
+            try {
+                ontologyKey = this.ontologyFile.getParent().register(service, ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY);
+            } catch (IOException e) {
+                service.close();
+                throw e;
+            }
+        }
         this.thread = new Thread(this::loop, "wiki-watcher");
         thread.setDaemon(true);
         thread.setUncaughtExceptionHandler((t, e) -> {
@@ -163,10 +186,16 @@ public final class WikiWatcher implements AutoCloseable {
 
     private boolean handle(WatchKey key) {
         Path dir = dirs.get(key);
+        boolean inWiki = dir != null;
+        if (dir == null && key.equals(ontologyKey)) {
+            dir = ontologyFile.getParent();
+        }
         boolean relevant = false;
         for (WatchEvent<?> event : key.pollEvents()) {
             if (event.kind() == OVERFLOW) {
                 rescan();
+                wikiChanged = true;
+                ontologyChanged = ontologyFile != null;
                 relevant = true;
                 continue;
             }
@@ -174,13 +203,20 @@ public final class WikiWatcher implements AutoCloseable {
                 continue;
             }
             Path p = dir.resolve((Path) event.context());
-            if (ignored(p)) {
+            if (p.equals(ontologyFile)) {
+                ontologyChanged = true;
+                relevant = true;
+                continue;
+            }
+            if (!inWiki || ignored(p)) {
                 continue;
             }
             if (event.kind() == ENTRY_CREATE && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
                 registerTree(p);
+                wikiChanged = true;
                 relevant = true;
             } else if (p.getFileName().toString().endsWith(".md") || dirs.containsValue(p)) {
+                wikiChanged = true;
                 relevant = true;
             }
         }
@@ -189,6 +225,12 @@ public final class WikiWatcher implements AutoCloseable {
             if (root.equals(dir)) {
                 LOG.error("event=watch_lost path={}", root);
                 onProblem.accept("wiki directory gone");
+            }
+            if (key.equals(ontologyKey)) {
+                LOG.error("event=watch_lost path={}", ontologyFile.getParent());
+                ontologyKey = null;
+                ontologyChanged = true;
+                relevant = true;
             }
         }
         return relevant;
@@ -199,8 +241,15 @@ public final class WikiWatcher implements AutoCloseable {
     }
 
     private void run() {
+        boolean ontology = ontologyChanged;
+        boolean wiki = wikiChanged;
+        ontologyChanged = false;
+        wikiChanged = false;
         try {
-            action.run();
+            boolean reloaded = ontology && reloadOntology.getAsBoolean();
+            if (reloaded || wiki) {
+                action.run();
+            }
         } catch (RuntimeException e) {
             LOG.error("event=rebuild_failed error=\"{}\"", Engine.oneLine(e));
         }

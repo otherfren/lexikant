@@ -197,6 +197,50 @@ class EngineTest {
         assertThat(search("Datenbank")).first().isEqualTo("begriffe/norm.md");
     }
 
+    private String boundTo(String name) {
+        return engine.read(s -> s.store().resolve(name).path());
+    }
+
+    private List<String> findingPaths(String kind) {
+        return engine.read(s -> s.store().findings(kind, 100)).stream()
+                .flatMap(g -> g.items().stream()).map(i -> i.path() + " " + i.detail()).toList();
+    }
+
+    @Test
+    void aReloadedOntologyTakesEffectWithTheNextRebuildAndABadOneIsReportedAndSurvived() throws IOException {
+        Path original = Path.of("src/test/resources/ontology.yaml");
+        Path file = Files.copy(original, tmp.resolve("ontology.yaml"));
+        engine.rebuild();
+        assertThat(findingPaths("undeclared_key")).isEmpty();
+        assertThat(boundTo("Property")).isEqualTo("begriffe/eigentum.md");
+
+        Files.writeString(file, Files.readString(original).replace("properties: [born, died]", "properties: [died]")
+                .replace("link_keys: [title, alias, stem]", "link_keys: [title, stem]"));
+        assertThat(engine.loadOntology(file)).isTrue();
+        assertThat(engine.status().ontologyError()).isNull();
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(findingPaths("undeclared_key")).containsExactly("personen/rothbard.md born");
+        assertThat(boundTo("Property")).isNull();
+        assertThat(engine.ontology().types().get("person").properties()).containsExactly("died");
+
+        Files.writeString(file, "version: 2\ntypes: {a: {}}\n");
+        assertThat(engine.loadOntology(file)).isFalse();
+        assertThat(engine.status().ontologyError()).contains("version");
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(findingPaths("undeclared_key")).containsExactly("personen/rothbard.md born");
+
+        Files.delete(file);
+        assertThat(engine.loadOntology(file)).isFalse();
+        assertThat(engine.status().ontologyError()).contains("NoSuchFileException");
+
+        Files.copy(original, file);
+        assertThat(engine.loadOntology(file)).isTrue();
+        assertThat(engine.status().ontologyError()).isNull();
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(findingPaths("undeclared_key")).isEmpty();
+        assertThat(boundTo("Property")).isEqualTo("begriffe/eigentum.md");
+    }
+
     @Test
     void aSecondEngineOnTheSameDataDirectoryIsRefused() {
         assertThatThrownBy(() -> Engine.open(wiki, OntologyTest.fixture(), data, null))

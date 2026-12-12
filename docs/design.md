@@ -23,7 +23,7 @@ java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--da
 | Search | Lucene directly (BM25 is its default similarity). H2 full-text is not used. |
 | MCP | Official Java SDK, fixed tools, read-only, no free-form query tool. |
 | Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication, and a non-loopback bind says so at start-up. Requests with an `Origin` header are refused; on loopback the `Host` must be a loopback name (DNS rebinding). Requests are capped at 1 MiB. |
-| Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. |
+| Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. Watched while running (its directory, for its name, since editors replace by rename): a valid change is reloaded and rebuilt; an invalid or deleted file keeps the previous ontology and shows as `status.ontology_error` until a valid one is loaded. |
 | Deviations | Imported and reported through `wiki_health`, never a failed import. |
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
 | Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable: unopenable stores are wiped once. A lock file keeps a second instance out. |

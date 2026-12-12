@@ -44,6 +44,7 @@ class MainTest {
         assertThat(c.port()).isEqualTo(8765);
         assertThat(c.lang()).isNull();
         assertThat(c.ontology().types()).containsKey("concept");
+        assertThat(c.ontologyFile()).isEqualTo(Path.of(ONTOLOGY).toAbsolutePath().normalize());
     }
 
     @Test

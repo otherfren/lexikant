@@ -255,11 +255,15 @@ class ToolsTest {
         Map<String, Object> st = (Map<String, Object>) r.get("status");
         assertThat(st).containsEntry("state", "ready").containsEntry("pages", 11).containsEntry("lang", "de")
                 .containsKeys("edges", "findings", "pages_lang", "built_at", "build_ms", "error")
-                .containsEntry("watch_error", "not started");
+                .containsEntry("watch_error", "not started").containsEntry("ontology_error", null);
         engine.watchProblem("not watching 1 directories, first x: AccessDeniedException");
         @SuppressWarnings("unchecked")
         Map<String, Object> watched = (Map<String, Object>) tools.call("wiki_health", Map.of()).get("status");
         assertThat(watched).containsEntry("watch_error", "not watching 1 directories, first x: AccessDeniedException");
+        engine.loadOntology(Files.writeString(tmp.resolve("bad.yaml"), "version: 2\ntypes: {a: {}}\n"));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> bad = (Map<String, Object>) tools.call("wiki_health", Map.of()).get("status");
+        assertThat(bad).containsEntry("ontology_error", "ontology version must be 1, got 2");
 
         Map<String, Object> onlyOrphans = tools.call("wiki_health", Map.of("kind", "orphan"));
         assertThat(onlyOrphans).containsEntry("orphans_total", 2).containsEntry("dangling_total", 0);

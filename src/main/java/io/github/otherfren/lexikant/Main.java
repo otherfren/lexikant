@@ -26,7 +26,7 @@ public final class Main {
         }
     }
 
-    public record Config(Path wikiDir, Ontology ontology, Path dataDir, String bind, int port, String lang) {}
+    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, String bind, int port, String lang) {}
 
     static final String USAGE = """
             usage: java -jar lexikant.jar <wiki-dir> --ontology FILE [options]
@@ -106,7 +106,8 @@ public final class Main {
             err.println("lexikant: first build failed, serving " + http.uri() + ": " + engine.status().error());
         }
         try {
-            watcher[0] = new WikiWatcher(c.wikiDir(), c.dataDir(), DEBOUNCE, engine::rebuild, engine::watchProblem);
+            watcher[0] = new WikiWatcher(c.wikiDir(), c.dataDir(), c.ontologyFile(), DEBOUNCE, engine::rebuild,
+                    () -> engine.loadOntology(c.ontologyFile()), engine::watchProblem);
             watcher[0].start();
         } catch (IOException e) {
             engine.watchProblem("not watching: " + Engine.oneLine(e));
@@ -189,7 +190,7 @@ public final class Main {
         Path data = opts.containsKey("--data") ? Path.of(opts.get("--data")).toAbsolutePath().normalize()
                 : Path.of(wiki + ".lexikant");
         writable(data);
-        return new Config(wiki, ontology, data, bind, port, lang);
+        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, bind, port, lang);
     }
 
     // null on loopback

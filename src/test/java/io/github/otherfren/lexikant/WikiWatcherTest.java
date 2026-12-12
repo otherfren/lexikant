@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
@@ -26,7 +27,11 @@ class WikiWatcherTest {
     @TempDir
     Path wiki;
 
+    @TempDir
+    Path elsewhere;
+
     private final AtomicInteger calls = new AtomicInteger();
+    private final AtomicInteger reloads = new AtomicInteger();
     private final AtomicReference<String> problem = new AtomicReference<>();
     private WikiWatcher watcher;
 
@@ -49,6 +54,22 @@ class WikiWatcherTest {
     private void start(Runnable action, Duration debounce) throws IOException {
         watcher = new WikiWatcher(wiki, null, debounce, action, problem::set);
         watcher.start();
+    }
+
+    private void startWithOntology(Path ontology, boolean valid) throws IOException {
+        watcher = new WikiWatcher(wiki, null, ontology, DEBOUNCE, calls::incrementAndGet, () -> {
+            reloads.incrementAndGet();
+            return valid;
+        }, problem::set);
+        watcher.start();
+    }
+
+    private static void await(AtomicInteger counter, int n) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (counter.get() < n && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        Thread.sleep(DEBOUNCE.toMillis() * 4);
     }
 
     // waits generously for n calls, then a quiet period in which no further call may come
@@ -150,6 +171,56 @@ class WikiWatcherTest {
         } finally {
             Files.setPosixFilePermissions(closed, PosixFilePermissions.fromString("rwx------"));
         }
+    }
+
+    @Test
+    void anOntologyReplacedByRenameReloadsAndRebuildsEachTime() throws Exception {
+        Path file = Files.writeString(elsewhere.resolve("ontology.yaml"), "a");
+        startWithOntology(file, true);
+        for (int i = 1; i <= 2; i++) {
+            Path swap = Files.writeString(elsewhere.resolve(".ontology.yaml.swp"), "b" + i);
+            Files.move(swap, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            await(calls, i);
+            assertThat(reloads.get()).isEqualTo(i);
+            assertThat(calls.get()).isEqualTo(i);
+        }
+    }
+
+    @Test
+    void otherFilesBesideTheOntologyAreIgnored() throws Exception {
+        Path file = Files.writeString(elsewhere.resolve("ontology.yaml"), "a");
+        startWithOntology(file, true);
+        Files.writeString(elsewhere.resolve("notes.md"), "x");
+        Files.writeString(elsewhere.resolve("other.yaml"), "x");
+        Thread.sleep(DEBOUNCE.toMillis() * 5);
+        assertThat(reloads.get()).isZero();
+        assertThat(calls.get()).isZero();
+    }
+
+    @Test
+    void anInvalidOrDeletedOntologyDoesNotRebuild() throws Exception {
+        Path file = Files.writeString(elsewhere.resolve("ontology.yaml"), "a");
+        startWithOntology(file, false);
+        Files.writeString(file, "broken");
+        await(reloads, 1);
+        Files.delete(file);
+        await(reloads, 2);
+        assertThat(reloads.get()).isEqualTo(2);
+        assertThat(calls.get()).isZero();
+
+        Files.writeString(wiki.resolve("begriffe/norm.md"), "# Norm neu");
+        await(calls, 1);
+        assertThat(calls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void anOntologyInsideTheWikiIsWatchedToo() throws Exception {
+        Path file = Files.writeString(wiki.resolve(".ontology.yaml"), "a");
+        startWithOntology(file, true);
+        Files.writeString(file, "b");
+        await(calls, 1);
+        assertThat(reloads.get()).isEqualTo(1);
+        assertThat(calls.get()).isEqualTo(1);
     }
 
     @Test
