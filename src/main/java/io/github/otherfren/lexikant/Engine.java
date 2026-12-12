@@ -54,7 +54,7 @@ public final class Engine implements AutoCloseable {
     private final ReadWriteLock lock = new ReentrantReadWriteLock(true);
     private final Object rebuildLock = new Object();
 
-    // test hook: runs after both stores are prepared, before the swap
+    // test hook: runs under the write lock after both stores are prepared, before the swap
     Consumer<Graph> beforeSwap = g -> {};
 
     private volatile boolean serving;
@@ -190,24 +190,14 @@ public final class Engine implements AutoCloseable {
                 stores.store().prepare(graph);
                 SearchIndex.Pending pending = stores.index().prepare(graph, lang);
                 try {
-                    beforeSwap.accept(graph);
+                    swap(graph, pending);
                 } catch (RuntimeException e) {
-                    pending.rollback();
-                    throw e;
-                }
-                lock.writeLock().lock();
-                try {
-                    stores.store().activate();
                     try {
-                        pending.commit();
-                    } catch (RuntimeException e) {
-                        // the graph is already swapped: serve nothing rather than a mixed state
-                        serving = false;
-                        throw e;
+                        pending.rollback();
+                    } catch (RuntimeException r) {
+                        e.addSuppressed(r);
                     }
-                    serving = true;
-                } finally {
-                    lock.writeLock().unlock();
+                    throw e;
                 }
                 long ms = (System.nanoTime() - start) / 1_000_000;
                 last = new Status("ready", graph.nodes().size(), graph.edges().size(), graph.findings().size(), lang,
@@ -228,6 +218,29 @@ public final class Engine implements AutoCloseable {
             } finally {
                 building = false;
             }
+        }
+    }
+
+    // A failed index commit flips the graph back, so both stores keep serving the old state.
+    private void swap(Graph graph, SearchIndex.Pending pending) {
+        lock.writeLock().lock();
+        try {
+            beforeSwap.accept(graph);
+            stores.store().activate();
+            try {
+                pending.commit();
+            } catch (RuntimeException e) {
+                try {
+                    stores.store().revert();
+                } catch (RuntimeException r) {
+                    serving = false;
+                    e.addSuppressed(r);
+                }
+                throw e;
+            }
+            serving = true;
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 

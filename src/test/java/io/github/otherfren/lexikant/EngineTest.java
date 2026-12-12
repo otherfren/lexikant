@@ -122,6 +122,52 @@ class EngineTest {
     }
 
     @Test
+    void aFailedIndexCommitAfterTheGraphSwapKeepsBothOld() throws IOException {
+        engine.rebuild();
+        Path besitz = wiki.resolve("begriffe/besitz.md");
+        Files.writeString(besitz, Files.readString(besitz).replace("tatsächliche Herrschaft", "Zauberwort"));
+        Path index = data.resolve("index");
+        engine.beforeSwap = g -> {
+            try {
+                Files.setPosixFilePermissions(index, PosixFilePermissions.fromString("r-x------"));
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        };
+        boolean rebuilt;
+        try {
+            rebuilt = engine.rebuild();
+        } finally {
+            Files.setPosixFilePermissions(index, PosixFilePermissions.fromString("rwx------"));
+        }
+        assumeFalse(rebuilt && System.getProperty("user.name").equals("root"), "running as root");
+
+        assertThat(rebuilt).isFalse();
+        assertThat(engine.status().state()).isEqualTo("ready");
+        assertThat(engine.status().error()).contains("index commit failed");
+        assertThat(search("Zauberwort")).isEmpty();
+        assertThat(content("begriffe/besitz.md")).doesNotContain("Zauberwort");
+        assertThat(search("Datenbank")).first().isEqualTo("begriffe/norm.md");
+
+        engine.beforeSwap = g -> {};
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(search("Zauberwort")).containsExactly("begriffe/besitz.md");
+        assertThat(content("begriffe/besitz.md")).contains("Zauberwort");
+    }
+
+    @Test
+    void aFailureInsideTheSwapReleasesThePreparedIndex() throws IOException {
+        engine.rebuild();
+        engine.beforeSwap = g -> {
+            throw new IllegalStateException("injected");
+        };
+        assertThat(engine.rebuild()).isFalse();
+        engine.beforeSwap = g -> {};
+        assertThat(engine.rebuild()).isTrue();
+        assertThat(engine.status().error()).isNull();
+    }
+
+    @Test
     void languageComesFromTheFlagElseThePages() throws IOException {
         engine.close();
         engine = Engine.open(wiki, OntologyTest.fixture(), data, "en");

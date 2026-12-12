@@ -166,9 +166,10 @@ public final class SearchIndex implements AutoCloseable {
         }
     }
 
-    // a written index that searchers see only after commit()
+    // a written index that searchers see only after commit(); rollback() after commit() does nothing
     public final class Pending {
         private final IndexWriter writer;
+        private boolean done;
 
         private Pending(IndexWriter writer) {
             this.writer = writer;
@@ -178,14 +179,23 @@ public final class SearchIndex implements AutoCloseable {
             try {
                 writer.commit();
                 writer.close();
-                manager.maybeRefreshBlocking();
+                done = true;
             } catch (IOException e) {
                 rollback();
                 throw new UncheckedIOException("index commit failed", e);
             }
+            try {
+                manager.maybeRefreshBlocking();
+            } catch (IOException e) {
+                throw new UncheckedIOException("index refresh failed", e);
+            }
         }
 
         public void rollback() {
+            if (done) {
+                return;
+            }
+            done = true;
             try {
                 writer.rollback();
             } catch (IOException e) {

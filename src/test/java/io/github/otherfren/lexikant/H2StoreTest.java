@@ -24,6 +24,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -121,6 +127,50 @@ class H2StoreTest {
         store.close();
         store = H2Store.open(dataDir, ONTOLOGY);
         assertThat(store.get("a.md")).isPresent();
+    }
+
+    @Test
+    void aReadCompletesWhileABuildIsInFlight() throws Exception {
+        CountDownLatch inBuild = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        store.duringPrepare = () -> {
+            inBuild.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> build = pool.submit(() -> store.prepare(graph("a.md", "---\ntype: concept\ntitle: A\n---\nText.")));
+            assertThat(inBuild.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<Optional<PageView>> read = pool.submit(() -> store.get("begriffe/norm.md"));
+            assertThat(read.get(10, TimeUnit.SECONDS)).isPresent();
+            release.countDown();
+            build.get(10, TimeUnit.SECONDS);
+            store.activate();
+            assertThat(store.get("a.md")).isPresent();
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void revertGoesBackToTheGenerationBeforeActivate() {
+        store.prepare(graph("a.md", "---\ntype: concept\ntitle: A\n---\nText."));
+        store.activate();
+        store.revert();
+        assertThat(store.get("a.md")).isEmpty();
+        assertThat(store.stats().nodes()).isEqualTo(9);
+        assertThatThrownBy(() -> store.revert()).isInstanceOf(IllegalStateException.class);
+        store.close();
+        store = H2Store.open(dataDir, ONTOLOGY);
+        assertThat(store.stats().nodes()).isEqualTo(9);
+        store.replace(graph("b.md", "---\ntype: concept\ntitle: B\n---\nText."));
+        assertThat(store.get("b.md")).isPresent();
+        assertThat(store.stats().nodes()).isEqualTo(1);
     }
 
     @Test

@@ -29,7 +29,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
-// Methods are synchronized: replace() points the one connection at the schema it is filling.
+// Readers share one connection under this monitor; prepare() fills the inactive schema on its own connection.
 public final class H2Store implements AutoCloseable {
 
     public static final class StoreException extends RuntimeException {
@@ -110,13 +110,19 @@ public final class H2Store implements AutoCloseable {
     private static final List<String> GENERATIONS = List.of("G0", "G1");
 
     private final Connection conn;
+    private final Connection build;
+    private final Object buildLock = new Object();
     private final Ontology ontology;
     private final Set<String> symmetric = new HashSet<>();
     private String active;
+    // the generation activate() replaced, kept intact until the next prepare() so revert() can return to it
+    private String previous;
     private boolean prepared;
+    Runnable duringPrepare = () -> {};
 
-    private H2Store(Connection conn, Ontology ontology, String active) {
+    private H2Store(Connection conn, Connection build, Ontology ontology, String active) {
         this.conn = conn;
+        this.build = build;
         this.ontology = ontology;
         this.active = active;
         ontology.predicates().values().stream().filter(Predicate::symmetric).map(Predicate::name).forEach(symmetric::add);
@@ -126,8 +132,9 @@ public final class H2Store implements AutoCloseable {
         try {
             Files.createDirectories(dataDir);
             // RETENTION_TIME=0 lets a rebuild reuse the space just freed; it trades crash safety, the store is disposable
-            Connection c = DriverManager.getConnection(
-                    "jdbc:h2:file:" + dataDir.toAbsolutePath().resolve("graph") + ";COMPRESS=TRUE;RETENTION_TIME=0", "sa", "");
+            String url = "jdbc:h2:file:" + dataDir.toAbsolutePath().resolve("graph") + ";COMPRESS=TRUE;RETENTION_TIME=0";
+            Connection c = DriverManager.getConnection(url, "sa", "");
+            Connection b = null;
             try (Statement s = c.createStatement()) {
                 for (String g : GENERATIONS) {
                     s.execute("CREATE SCHEMA IF NOT EXISTS " + g);
@@ -146,8 +153,12 @@ public final class H2Store implements AutoCloseable {
                     s.execute("INSERT INTO PUBLIC.meta VALUES ('" + active + "')");
                 }
                 s.execute("SET SCHEMA " + active);
-                return new H2Store(c, ontology, active);
+                b = DriverManager.getConnection(url, "sa", "");
+                return new H2Store(c, b, ontology, active);
             } catch (SQLException e) {
+                if (b != null) {
+                    b.close();
+                }
                 c.close();
                 throw e;
             }
@@ -157,58 +168,88 @@ public final class H2Store implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        try {
-            conn.close();
-        } catch (SQLException e) {
-            throw new StoreException("cannot close graph store", e);
+    public void close() {
+        synchronized (buildLock) {
+            synchronized (this) {
+                try {
+                    try {
+                        build.close();
+                    } finally {
+                        conn.close();
+                    }
+                } catch (SQLException e) {
+                    throw new StoreException("cannot close graph store", e);
+                }
+            }
         }
     }
 
-    public synchronized void replace(Graph graph) {
-        prepare(graph);
-        activate();
+    public void replace(Graph graph) {
+        synchronized (buildLock) {
+            prepare(graph);
+            activate();
+        }
     }
 
     // Fills the inactive schema; readers keep the active one until activate(). DELETE of the old rows
     // instead would keep them in H2's undo log and more than double the file per rebuild.
-    public synchronized void prepare(Graph graph) {
-        String target = inactive();
-        prepared = false;
-        try (Statement s = conn.createStatement()) {
-            truncate(s, target);
-            s.execute("SET SCHEMA " + target);
-            conn.setAutoCommit(false);
-            try {
-                insert(graph);
-                conn.commit();
-            } catch (SQLException | RuntimeException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(true);
-                s.execute("SET SCHEMA " + active);
+    public void prepare(Graph graph) {
+        synchronized (buildLock) {
+            String target = inactive();
+            prepared = false;
+            previous = null;
+            try (Statement s = build.createStatement()) {
+                truncate(s, target);
+                s.execute("SET SCHEMA " + target);
+                build.setAutoCommit(false);
+                try {
+                    insert(graph);
+                    duringPrepare.run();
+                    build.commit();
+                } catch (SQLException | RuntimeException e) {
+                    build.rollback();
+                    throw e;
+                } finally {
+                    build.setAutoCommit(true);
+                }
+                prepared = true;
+            } catch (SQLException e) {
+                throw new StoreException("replace failed", e);
             }
-            prepared = true;
-        } catch (SQLException e) {
-            throw new StoreException("replace failed", e);
         }
     }
 
-    public synchronized void activate() {
-        if (!prepared) {
-            throw new IllegalStateException("nothing prepared");
-        }
-        String target = inactive();
-        try (Statement s = conn.createStatement()) {
-            s.executeUpdate("UPDATE PUBLIC.meta SET active = '" + target + "'");
-            s.execute("SET SCHEMA " + target);
+    public void activate() {
+        synchronized (buildLock) {
+            if (!prepared) {
+                throw new IllegalStateException("nothing prepared");
+            }
             String old = active;
-            active = target;
+            point(inactive());
+            previous = old;
             prepared = false;
-            truncate(s, old);
+        }
+    }
+
+    public void revert() {
+        synchronized (buildLock) {
+            if (previous == null) {
+                throw new IllegalStateException("nothing to revert");
+            }
+            point(previous);
+            previous = null;
+        }
+    }
+
+    private synchronized void point(String target) {
+        try (PreparedStatement ps = conn.prepareStatement("UPDATE PUBLIC.meta SET active = ?");
+             Statement s = conn.createStatement()) {
+            ps.setString(1, target);
+            ps.executeUpdate();
+            s.execute("SET SCHEMA " + target);
+            active = target;
         } catch (SQLException e) {
-            throw new StoreException("activate failed", e);
+            throw new StoreException("cannot switch generation", e);
         }
     }
 
@@ -223,11 +264,11 @@ public final class H2Store implements AutoCloseable {
     }
 
     private void insert(Graph graph) throws SQLException {
-        try (PreparedStatement node = conn.prepareStatement("INSERT INTO node VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-             PreparedStatement prop = conn.prepareStatement("INSERT INTO node_prop VALUES (?, ?, ?, ?)");
-             PreparedStatement list = conn.prepareStatement("INSERT INTO node_list VALUES (?, ?, ?, ?)");
-             PreparedStatement name = conn.prepareStatement("INSERT INTO name VALUES (?, ?, ?)");
-             PreparedStatement section = conn.prepareStatement("INSERT INTO section VALUES (?, ?, ?, ?)")) {
+        try (PreparedStatement node = build.prepareStatement("INSERT INTO node VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+             PreparedStatement prop = build.prepareStatement("INSERT INTO node_prop VALUES (?, ?, ?, ?)");
+             PreparedStatement list = build.prepareStatement("INSERT INTO node_list VALUES (?, ?, ?, ?)");
+             PreparedStatement name = build.prepareStatement("INSERT INTO name VALUES (?, ?, ?)");
+             PreparedStatement section = build.prepareStatement("INSERT INTO section VALUES (?, ?, ?, ?)")) {
             for (Node n : graph.nodes()) {
                 String p = n.path();
                 node.setString(1, p);
@@ -282,7 +323,7 @@ public final class H2Store implements AutoCloseable {
             name.executeBatch();
             section.executeBatch();
         }
-        try (PreparedStatement edge = conn.prepareStatement("INSERT INTO edge VALUES (?, ?, ?, ?, ?, ?)")) {
+        try (PreparedStatement edge = build.prepareStatement("INSERT INTO edge VALUES (?, ?, ?, ?, ?, ?)")) {
             for (Edge e : graph.edges()) {
                 edge.setString(1, e.src());
                 edge.setString(2, e.dst());
@@ -298,7 +339,7 @@ public final class H2Store implements AutoCloseable {
             }
             edge.executeBatch();
         }
-        try (PreparedStatement finding = conn.prepareStatement("INSERT INTO finding VALUES (?, ?, ?, ?)")) {
+        try (PreparedStatement finding = build.prepareStatement("INSERT INTO finding VALUES (?, ?, ?, ?)")) {
             int ord = 0;
             for (Finding f : graph.findings()) {
                 finding.setInt(1, ord++);
