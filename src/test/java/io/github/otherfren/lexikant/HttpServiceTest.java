@@ -105,6 +105,31 @@ class HttpServiceTest {
         assertThat(post(Map.of("Origin", "http://evil.example")).statusCode()).isEqualTo(403);
     }
 
+    private HttpResponse<String> postRaw(String body) throws Exception {
+        HttpRequest r = HttpRequest.newBuilder(http.uri())
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        try (HttpClient c = HttpClient.newHttpClient()) {
+            return c.send(r, HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    @Test
+    void aMalformedRequestGetsAnErrorWithoutStackTrace() throws Exception {
+        HttpResponse<String> r = postRaw("{bad");
+        assertThat(r.statusCode()).isEqualTo(400);
+        assertThat(r.body()).contains("\"code\":-32600").doesNotContain("stackTrace").doesNotContain("java");
+    }
+
+    @Test
+    void aRequestOverOneMebibyteIsRefused() throws Exception {
+        String name = "x".repeat(HttpService.MAX_REQUEST);
+        HttpResponse<String> r = postRaw("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":"
+                + "{\"name\":\"wiki_resolve\",\"arguments\":{\"name\":\"" + name + "\"}}}");
+        assertThat(r.statusCode()).isEqualTo(413);
+    }
+
     @Test
     void otherPathsAreNotServed() throws Exception {
         URI other = http.uri().resolve("/");

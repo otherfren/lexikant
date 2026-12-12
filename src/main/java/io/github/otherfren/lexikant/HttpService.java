@@ -2,10 +2,12 @@ package io.github.otherfren.lexikant;
 
 import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.json.McpJsonMapper;
+import io.modelcontextprotocol.json.TypeRef;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpStatelessSyncServer;
 import io.modelcontextprotocol.server.transport.DefaultServerTransportSecurityValidator;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
+import io.modelcontextprotocol.spec.McpError;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import io.modelcontextprotocol.spec.McpSchema.ServerCapabilities;
 import io.modelcontextprotocol.spec.McpSchema.Tool;
@@ -14,7 +16,9 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
 import org.eclipse.jetty.server.HttpConfiguration;
 import org.eclipse.jetty.server.HttpConnectionFactory;
@@ -27,6 +31,7 @@ import org.slf4j.LoggerFactory;
 public final class HttpService implements AutoCloseable {
 
     public static final String ENDPOINT = "/mcp";
+    static final int MAX_REQUEST = 1 << 20;
 
     private static final Logger LOG = LoggerFactory.getLogger(HttpService.class);
     private static final ToolAnnotations READ_ONLY = new ToolAnnotations(null, true, false, true, false, null);
@@ -44,9 +49,10 @@ public final class HttpService implements AutoCloseable {
     public static HttpService start(String bind, int port, Tools tools) throws IOException {
         McpJsonMapper json = McpJsonDefaults.getMapper();
         HttpServletStatelessServerTransport transport = HttpServletStatelessServerTransport.builder()
-                .jsonMapper(json)
+                .jsonMapper(new TracelessErrors(json))
                 .messageEndpoint(ENDPOINT)
                 .securityValidator(validator(bind))
+                .maxRequestSize(MAX_REQUEST)
                 .build();
         McpServer.StatelessSyncSpecification spec = McpServer.sync(transport)
                 .serverInfo("lexikant", version())
@@ -91,9 +97,63 @@ public final class HttpService implements AutoCloseable {
         return b.build();
     }
 
-    private static CallToolResult call(McpJsonMapper json, Tools.Def d, java.util.Map<String, Object> args) {
+    // The transport writes a refused request's McpError as a whole object, stack trace included.
+    private record TracelessErrors(McpJsonMapper json) implements McpJsonMapper {
+        private Object visible(Object value) {
+            if (!(value instanceof McpError e)) {
+                return value;
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("jsonrpc", "2.0");
+            m.put("id", null);
+            m.put("error", e.getJsonRpcError());
+            return m;
+        }
+
+        @Override
+        public String writeValueAsString(Object value) throws IOException {
+            return json.writeValueAsString(visible(value));
+        }
+
+        @Override
+        public byte[] writeValueAsBytes(Object value) throws IOException {
+            return json.writeValueAsBytes(visible(value));
+        }
+
+        @Override
+        public <T> T readValue(String content, Class<T> type) throws IOException {
+            return json.readValue(content, type);
+        }
+
+        @Override
+        public <T> T readValue(byte[] content, Class<T> type) throws IOException {
+            return json.readValue(content, type);
+        }
+
+        @Override
+        public <T> T readValue(String content, TypeRef<T> type) throws IOException {
+            return json.readValue(content, type);
+        }
+
+        @Override
+        public <T> T readValue(byte[] content, TypeRef<T> type) throws IOException {
+            return json.readValue(content, type);
+        }
+
+        @Override
+        public <T> T convertValue(Object value, Class<T> type) {
+            return json.convertValue(value, type);
+        }
+
+        @Override
+        public <T> T convertValue(Object value, TypeRef<T> type) {
+            return json.convertValue(value, type);
+        }
+    }
+
+    private static CallToolResult call(McpJsonMapper json, Tools.Def d, Map<String, Object> args) {
         try {
-            String text = json.writeValueAsString(d.handler().apply(args == null ? java.util.Map.of() : args));
+            String text = json.writeValueAsString(d.handler().apply(args == null ? Map.of() : args));
             return CallToolResult.builder().addTextContent(text).isError(false).build();
         } catch (Tools.Failure f) {
             return CallToolResult.builder().addTextContent(f.getMessage()).isError(true).build();
