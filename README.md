@@ -29,7 +29,7 @@ java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR
 
 The data directory is disposable: every start rebuilds it, and it can be deleted while lexikant is stopped. Changed files in the wiki are picked up without a restart.
 
-Memory: `-Xmx256m` serves a 3.7k-page wiki at about 490 MB RSS; the default heap takes about 1.1 GB.
+Memory: `-Xmx256m` serves a 3.7k-page wiki at about 480 MB RSS, rebuilds included; the default heap takes 0.8 to 1.2 GB.
 
 ## Connect
 
