@@ -131,13 +131,13 @@ class H2StoreTest {
 
     @Test
     void listStaysInsideAFolder() {
-        assertThat(store.list("begriffe", 0, 10).items()).extracting(Entry::path).containsExactly(
+        assertThat(store.list("begriffe", null, 10).items()).extracting(Entry::path).containsExactly(
                 "begriffe/besitz.md", "begriffe/eigentum.md", "begriffe/norm.md",
                 "begriffe/privateigentum.md", "begriffe/recht.md");
-        assertThat(store.list("begriffe/", 0, 10).total()).isEqualTo(5);
-        assertThat(store.list("begr", 0, 10).total()).isZero();
-        assertThat(store.list("", 0, 100).total()).isEqualTo(9);
-        H2Store.Listing page = store.list("begriffe", 1, 2);
+        assertThat(store.list("begriffe/", null, 10).total()).isEqualTo(5);
+        assertThat(store.list("begr", null, 10).total()).isZero();
+        assertThat(store.list("", null, 100).total()).isEqualTo(9);
+        H2Store.Listing page = store.list("begriffe", "begriffe/besitz.md", 2);
         assertThat(page.total()).isEqualTo(5);
         assertThat(page.items()).extracting(Entry::path).containsExactly("begriffe/eigentum.md", "begriffe/norm.md");
         Entry e = page.items().get(0);
@@ -148,7 +148,7 @@ class H2StoreTest {
     @Test
     void listTreatsLikeWildcardsLiterally() {
         store.replace(graph("a_b/x.md", "---\ntitle: X\n---\n", "axb/y.md", "---\ntitle: Y\n---\n"));
-        assertThat(store.list("a_b", 0, 10).items()).extracting(Entry::path).containsExactly("a_b/x.md");
+        assertThat(store.list("a_b", null, 10).items()).extracting(Entry::path).containsExactly("a_b/x.md");
     }
 
     @Test

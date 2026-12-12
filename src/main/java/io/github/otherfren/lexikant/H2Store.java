@@ -350,7 +350,8 @@ public final class H2Store implements AutoCloseable {
         }
     }
 
-    public synchronized Listing list(String prefix, int offset, int limit) {
+    // after: continue behind this path, null from the start
+    public synchronized Listing list(String prefix, String after, int limit) {
         String folder = folderPattern(prefix);
         try {
             int total;
@@ -359,8 +360,8 @@ public final class H2Store implements AutoCloseable {
                 total = rs.getInt(1);
             }
             List<Entry> items = new ArrayList<>();
-            try (ResultSet rs = query("SELECT path, bytes, title FROM node WHERE path LIKE ? ESCAPE '\\'"
-                    + " ORDER BY path OFFSET ? ROWS FETCH NEXT ? ROWS ONLY", folder, Math.max(0, offset), Math.max(0, limit))) {
+            try (ResultSet rs = query("SELECT path, bytes, title FROM node WHERE path LIKE ? ESCAPE '\\' AND path > ?"
+                    + " ORDER BY path FETCH NEXT ? ROWS ONLY", folder, after == null ? "" : after, Math.max(0, limit))) {
                 while (rs.next()) {
                     items.add(new Entry(rs.getString(1), rs.getInt(2), rs.getString(3)));
                 }
