@@ -28,7 +28,8 @@ public final class Ontology {
     public record Type(String name, String folder, Set<String> properties) {}
 
     public record Predicate(String name, Set<String> from, Set<String> to, boolean sameType,
-                            boolean symmetric, boolean transitive, boolean navigation, boolean locator) {}
+                            boolean symmetric, boolean transitive, boolean navigation, boolean locator,
+                            boolean text) {}
 
     record Required(String key, Set<String> except) {}
 
@@ -97,7 +98,7 @@ public final class Ontology {
                     }
                 }
                 predicates.put(name, new Predicate(name, from, to, flag(d, "same_type"), flag(d, "symmetric"),
-                        flag(d, "transitive"), flag(d, "navigation"), flag(d, "locator")));
+                        flag(d, "transitive"), flag(d, "navigation"), flag(d, "locator"), flag(d, "text")));
             });
         }
 

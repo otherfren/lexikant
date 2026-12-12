@@ -51,13 +51,13 @@ public final class GraphBuilder {
             p.problems().forEach(problem -> finding(problem, p.path(), ""));
             checkSchema(n, p.frontMatter());
             headerLinks.get(p.path()).forEach((predicate, targets) ->
-                    targets.forEach(t -> link(n, predicate, t, null, -1, true)));
+                    targets.forEach(t -> link(n, predicate, t, null, -1, true, true)));
             for (Link l : p.links()) {
                 String predicate = l.predicate() == null ? ontology.plainLink() : l.predicate();
                 if (l.predicate() != null && !ontology.predicates().containsKey(predicate)) {
                     finding("undeclared_predicate", p.path(), predicate);
                 }
-                link(n, predicate, l.target(), l.trailing(), l.section(), false);
+                link(n, predicate, l.target(), l.trailing(), l.section(), false, l.predicate() != null);
             }
         }
         duplicates();
@@ -116,7 +116,8 @@ public final class GraphBuilder {
         }
     }
 
-    private void link(Node src, String predicate, String target, String trailing, int section, boolean header) {
+    private void link(Node src, String predicate, String target, String trailing, int section, boolean header,
+                      boolean typed) {
         Predicate p = ontology.predicates().get(predicate);
         if (p != null && p.navigation()) {
             return;
@@ -127,6 +128,9 @@ public final class GraphBuilder {
             return;
         }
         if (r.path().equals(src.path())) {
+            if (typed) {
+                finding("self_link", src.path(), predicate);
+            }
             return;
         }
         Node dst = nodes.get(r.path());
@@ -174,6 +178,13 @@ public final class GraphBuilder {
                 }
             }
         });
+        // a predicate key's props are the values that were not links
+        for (String key : fm.keySet()) {
+            Predicate p = ontology.predicates().get(key);
+            if (p != null && !p.text() && !p.navigation()) {
+                n.props().getOrDefault(key, List.of()).forEach(v -> finding("text_relation", n.path(), key + "=" + v));
+            }
+        }
     }
 
     private void duplicates() {

@@ -142,6 +142,37 @@ class GraphBuilderTest {
     void selfLinksAreDropped() {
         Graph g = build(concept("a.md", "A", "[[A]] und [[a]]"));
         assertThat(g.edges()).isEmpty();
+        assertThat(findings(g, "self_link")).isEmpty();
+    }
+
+    @Test
+    void typedSelfLinksAreReportedWithoutAnEdge() {
+        Graph g = build(page("a.md", "type: concept\ntitle: A\nis_a: \"[[A]]\"",
+                "[[A]] [[presupposes::a]] [[startpunkt::A]] [[derived_from::A]]"));
+        assertThat(g.edges()).isEmpty();
+        assertThat(findings(g, "self_link")).containsExactly(
+                new Finding("self_link", "a.md", "is_a"),
+                new Finding("self_link", "a.md", "presupposes"),
+                new Finding("self_link", "a.md", "derived_from"));
+    }
+
+    @Test
+    void plainTextUnderAPredicateIsReportedUnlessItAllowsText() {
+        Graph g = build(
+                page("personen/p.md", "type: person\ntitle: P", ""),
+                page("werke/w.md", "type: work\ntitle: W\nauthor: Ein Verlag", ""),
+                page("begriffe/c.md", """
+                        type: concept
+                        title: C
+                        held_by: ["[[P]]", Jemand]
+                        is_a:
+                          - Etwas
+                        topic: ""
+                        startpunkt: Anfang""", ""));
+        assertThat(findings(g, "text_relation")).containsExactly(
+                new Finding("text_relation", "begriffe/c.md", "held_by=Jemand"),
+                new Finding("text_relation", "begriffe/c.md", "is_a=Etwas"));
+        assertThat(g.edges()).containsExactly(new Edge("begriffe/c.md", "personen/p.md", "held_by", null, -1, true));
     }
 
     @Test

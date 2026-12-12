@@ -24,6 +24,8 @@ class OntologyTest {
         assertThat(o.predicates().get("source").locator()).isTrue();
         assertThat(o.predicates().get("source").to()).containsExactly("work");
         assertThat(o.predicates().get("startpunkt").navigation()).isTrue();
+        assertThat(o.predicates().get("author").text()).isTrue();
+        assertThat(o.predicates().get("held_by").text()).isFalse();
         assertThat(o.plainLink()).isEqualTo("links_to");
         assertThat(o.linkKeys()).containsExactly("title", "alias", "stem");
         assertThat(o.enums().get("status")).contains("draft");

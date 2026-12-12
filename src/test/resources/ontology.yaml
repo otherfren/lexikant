@@ -23,7 +23,7 @@ predicates:
   contrasts_with: { symmetric: true }
   presupposes:    { from: [concept, principle], transitive: true }
   held_by:        { from: [concept, principle], to: [person] }
-  author:         { from: [work], to: [person] }
+  author:         { from: [work], to: [person], text: true }  # text: plain text is fine too, e.g. a corporate author
   source:         { to: [work], locator: true }
   startpunkt:     { navigation: true }
 plain_link: links_to
