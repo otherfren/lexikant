@@ -22,17 +22,17 @@ java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--da
 | Graph store | H2, embedded, file-based. |
 | Search | Lucene directly (BM25 is its default similarity). H2 full-text is not used. |
 | MCP | Official Java SDK, fixed tools, read-only, no free-form query tool. |
-| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication. |
+| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication. Requests with an `Origin` header are refused; on loopback the `Host` must be a loopback name (DNS rebinding). |
 | Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. |
 | Deviations | Imported and reported through `wiki_health`, never a failed import. |
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
-| Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable. |
+| Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable: unopenable stores are wiped once. A lock file keeps a second instance out. |
 | Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. |
 | Tool names | Mirror moltrepublic's read tools. |
 
 Versions found on Maven Central on 2026-12-12: MCP SDK 2.2.1, H2 2.5.252,
 Lucene 10.6.1, SnakeYAML 2.7, JUnit 6.1.3. Local: JDK 25, Maven 3.9.9. Jetty
-version to be picked at implementation.
+12.1.16 (ee11 servlet, the API the SDK's servlet transports are compiled against).
 
 ## Input, as measured on the sample wiki
 
@@ -87,7 +87,9 @@ page containing one of its parts. Each query word scores by its best field
 title_parts hold the same name. The dictionary and language are stored in
 the Lucene commit's user data, atomic with the index.
 
-A rebuild replaces both stores under a write lock; queries hold a read lock.
+A rebuild fills H2's inactive schema and prepares a Lucene commit beside the served state;
+only the swap (pointer flip, Lucene commit) takes the write lock, queries hold the read
+lock. A failure before the swap keeps the old state in both stores.
 
 ## MCP tools
 

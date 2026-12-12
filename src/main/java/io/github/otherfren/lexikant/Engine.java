@@ -58,6 +58,8 @@ public final class Engine implements AutoCloseable {
     Consumer<Graph> beforeSwap = g -> {};
 
     private volatile boolean serving;
+    private boolean closed;
+    private volatile boolean closing;
     private volatile boolean building = true;
     private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null);
 
@@ -149,6 +151,10 @@ public final class Engine implements AutoCloseable {
         return ontology;
     }
 
+    public boolean closing() {
+        return closing;
+    }
+
     public Status status() {
         Status s = last;
         String state = building ? "building" : serving ? "ready" : "failed";
@@ -171,6 +177,9 @@ public final class Engine implements AutoCloseable {
     // Both stores are filled beside the served state; only the swap takes the write lock.
     public boolean rebuild() {
         synchronized (rebuildLock) {
+            if (closed) {
+                return false;
+            }
             building = true;
             long start = System.nanoTime();
             try {
@@ -207,6 +216,10 @@ public final class Engine implements AutoCloseable {
                         graph.edges().size(), graph.findings().size(), lang, ms);
                 return true;
             } catch (IOException | RuntimeException e) {
+                if (closing) {
+                    LOG.info("event=build_aborted reason=shutdown");
+                    return false;
+                }
                 Status s = last;
                 last = new Status(s.state(), s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(),
                         s.buildMs(), oneLine(e));
@@ -237,6 +250,16 @@ public final class Engine implements AutoCloseable {
 
     @Override
     public void close() {
+        closing = true;
+        synchronized (rebuildLock) {
+            if (!closed) {
+                closed = true;
+                closeStores();
+            }
+        }
+    }
+
+    private void closeStores() {
         lock.writeLock().lock();
         try {
             serving = false;

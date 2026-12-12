@@ -56,6 +56,7 @@ public final class WikiWatcher implements AutoCloseable {
         thread.start();
     }
 
+    // No interrupt: it would close the stores' file channels under a running rebuild.
     @Override
     public void close() {
         try {
@@ -63,7 +64,6 @@ public final class WikiWatcher implements AutoCloseable {
         } catch (IOException e) {
             LOG.warn("event=watcher_close_failed error=\"{}\"", Engine.oneLine(e));
         }
-        thread.interrupt();
     }
 
     private boolean ignored(Path p) {

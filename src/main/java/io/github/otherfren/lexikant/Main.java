@@ -1,0 +1,199 @@
+package io.github.otherfren.lexikant;
+
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.logging.Level;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+public final class Main {
+
+    public static final class Refusal extends RuntimeException {
+        Refusal(String message) {
+            super(message, null, false, false);
+        }
+    }
+
+    public record Config(Path wikiDir, Ontology ontology, Path dataDir, String bind, int port, String lang) {}
+
+    static final String USAGE = """
+            usage: java -jar lexikant.jar <wiki-dir> --ontology FILE [options]
+              --ontology FILE  the wiki's ontology.yaml (required)
+              --port N         HTTP port (default 8765, 0 = any free port)
+              --bind ADDR      listen address (default 127.0.0.1)
+              --data DIR       disposable index directory (default <wiki-dir>.lexikant)
+              --lang de|en     search language (default: the pages' most frequent lang)
+            Serves MCP over HTTP at /mcp.""";
+
+    private static final Set<String> OPTIONS = Set.of("--ontology", "--port", "--bind", "--data", "--lang");
+    private static final Duration DEBOUNCE = Duration.ofMillis(500);
+    // held strongly: java.util.logging forgets the level of a collected logger
+    private static final java.util.logging.Logger LUCENE_VECTOR_LOG =
+            java.util.logging.Logger.getLogger("org.apache.lucene.internal.vectorization");
+
+    private Main() {}
+
+    public static void main(String[] args) {
+        int code = run(args, System.out, System.err);
+        // System.exit inside a shutdown hook's wake would block forever
+        if (code != 0) {
+            System.exit(code);
+        }
+    }
+
+    static int run(String[] args, PrintStream out, PrintStream err) {
+        if (List.of(args).contains("--help") || List.of(args).contains("-h")) {
+            out.println(USAGE);
+            return 0;
+        }
+        Config c;
+        try {
+            c = parse(args);
+        } catch (Refusal r) {
+            err.println("lexikant: " + r.getMessage());
+            return 2;
+        }
+        LUCENE_VECTOR_LOG.setLevel(Level.SEVERE);
+        Logger log = LoggerFactory.getLogger(Main.class);
+
+        Engine engine;
+        try {
+            engine = Engine.open(c.wikiDir(), c.ontology(), c.dataDir(), c.lang());
+        } catch (RuntimeException e) {
+            err.println("lexikant: " + e.getMessage());
+            return 1;
+        }
+        HttpService http;
+        try {
+            http = HttpService.start(c.bind(), c.port(), new Tools(engine));
+        } catch (IOException e) {
+            engine.close();
+            err.println("lexikant: cannot listen on " + c.bind() + ":" + c.port() + ": " + rootMessage(e));
+            return 1;
+        }
+        WikiWatcher[] watcher = new WikiWatcher[1];
+        Thread hook = new Thread(() -> {
+            if (watcher[0] != null) {
+                watcher[0].close();
+            }
+            http.close();
+            engine.close();
+            log.info("event=stopped");
+        }, "shutdown");
+        Runtime.getRuntime().addShutdownHook(hook);
+
+        if (engine.rebuild()) {
+            Engine.Status st = engine.status();
+            out.printf(Locale.ROOT, "ready %s pages=%d build=%.1fs%n", http.uri(), st.pages(), st.buildMs() / 1000.0);
+        } else if (!engine.closing()) {
+            err.println("lexikant: first build failed, serving " + http.uri() + ": " + engine.status().error());
+        }
+        try {
+            watcher[0] = new WikiWatcher(c.wikiDir(), c.dataDir(), DEBOUNCE, engine::rebuild);
+            watcher[0].start();
+        } catch (IOException e) {
+            log.error("event=watch_failed error=\"{}\"", Engine.oneLine(e));
+        }
+        try {
+            http.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return 0;
+    }
+
+    static Config parse(String[] args) {
+        Map<String, String> opts = new HashMap<>();
+        List<String> positional = new ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            if (!a.startsWith("--")) {
+                positional.add(a);
+                continue;
+            }
+            int eq = a.indexOf('=');
+            String name = eq < 0 ? a : a.substring(0, eq);
+            if (!OPTIONS.contains(name)) {
+                throw new Refusal("unknown option: " + name);
+            }
+            String value;
+            if (eq >= 0) {
+                value = a.substring(eq + 1);
+            } else if (i + 1 < args.length) {
+                value = args[++i];
+            } else {
+                throw new Refusal(name + " needs a value");
+            }
+            opts.put(name, value);
+        }
+        if (positional.isEmpty()) {
+            throw new Refusal("missing wiki directory, see --help");
+        }
+        if (positional.size() > 1) {
+            throw new Refusal("one wiki directory expected, got " + positional.size());
+        }
+        Path wiki = Path.of(positional.get(0)).toAbsolutePath().normalize();
+        if (!Files.exists(wiki)) {
+            throw new Refusal("wiki directory not found: " + wiki);
+        }
+        if (!Files.isDirectory(wiki)) {
+            throw new Refusal("not a directory: " + wiki);
+        }
+        String ontologyFile = opts.get("--ontology");
+        if (ontologyFile == null || ontologyFile.isBlank()) {
+            throw new Refusal("--ontology FILE is required");
+        }
+        Ontology ontology;
+        try {
+            ontology = Ontology.load(Path.of(ontologyFile));
+        } catch (Ontology.Invalid e) {
+            throw new Refusal(e.getMessage().lines().findFirst().orElse("invalid ontology"));
+        }
+        String lang = opts.get("--lang");
+        if (lang != null && !lang.equals("de") && !lang.equals("en")) {
+            throw new Refusal("--lang must be de or en, got " + lang);
+        }
+        int port = 8765;
+        if (opts.containsKey("--port")) {
+            try {
+                port = Integer.parseInt(opts.get("--port"));
+            } catch (NumberFormatException e) {
+                throw new Refusal("--port must be a number, got " + opts.get("--port"));
+            }
+            if (port < 0 || port > 65535) {
+                throw new Refusal("--port must be 0-65535, got " + port);
+            }
+        }
+        String bind = opts.getOrDefault("--bind", "127.0.0.1");
+        Path data = opts.containsKey("--data") ? Path.of(opts.get("--data")).toAbsolutePath().normalize()
+                : Path.of(wiki + ".lexikant");
+        writable(data);
+        return new Config(wiki, ontology, data, bind, port, lang);
+    }
+
+    private static void writable(Path data) {
+        try {
+            Files.createDirectories(data);
+            Files.delete(Files.createTempFile(data, ".probe", null));
+        } catch (IOException | SecurityException e) {
+            throw new Refusal("--data not writable: " + data);
+        }
+    }
+
+    private static String rootMessage(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null) {
+            t = t.getCause();
+        }
+        return t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+    }
+}
