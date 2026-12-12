@@ -3,7 +3,9 @@ package io.github.otherfren.lexikant;
 import io.github.otherfren.lexikant.Model.Link;
 import io.github.otherfren.lexikant.Model.Page;
 import io.github.otherfren.lexikant.Model.Section;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +31,9 @@ public final class PageParser {
         protected void addImplicitResolvers() {}
     }
 
+    static final int MAX_VALUES = 10_000;
+    static final int MAX_LOCATOR = 200;
+
     private PageParser() {}
 
     public static Page parse(String path, String content) {
@@ -48,7 +53,8 @@ public final class PageParser {
             try {
                 Object root = yaml().load(String.join("\n", block));
                 if (root instanceof Map<?, ?> m) {
-                    m.forEach((k, v) -> fm.put(String.valueOf(k), plain(v)));
+                    int[] budget = {MAX_VALUES};
+                    m.forEach((k, v) -> fm.put(String.valueOf(k), plain(v, budget)));
                 } else if (root != null) {
                     throw new YAMLException("front matter is not a mapping");
                 }
@@ -122,17 +128,22 @@ public final class PageParser {
         return -1;
     }
 
-    // explicit tags like !!int still construct non-strings
-    private static Object plain(Object v) {
+    // explicit tags like !!int still construct non-strings; the budget stops aliases expanding into a tree bomb
+    private static Object plain(Object v, int[] budget) {
+        if (--budget[0] < 0) {
+            throw new YAMLException("front matter has more than " + MAX_VALUES + " values");
+        }
         if (v == null) {
             return "";
         }
         if (v instanceof List<?> list) {
-            return list.stream().map(PageParser::plain).toList();
+            List<Object> out = new ArrayList<>(list.size());
+            list.forEach(x -> out.add(plain(x, budget)));
+            return List.copyOf(out);
         }
         if (v instanceof Map<?, ?> m) {
             Map<String, Object> out = new LinkedHashMap<>();
-            m.forEach((k, x) -> out.put(String.valueOf(k), plain(x)));
+            m.forEach((k, x) -> out.put(String.valueOf(k), plain(x, budget)));
             return out;
         }
         return String.valueOf(v);
@@ -220,12 +231,16 @@ public final class PageParser {
     // renders links outside inline code as text and collects them
     private static String render(String line, List<Link> links, int ord) {
         StringBuilder out = new StringBuilder();
+        Runs runs = null;
         int i = 0;
         while (i < line.length()) {
             char c = line.charAt(i);
             if (c == '`') {
                 int run = runLength(line, i, '`');
-                int closing = findRun(line, i + run, run);
+                if (runs == null) {
+                    runs = new Runs(line);
+                }
+                int closing = runs.next(i + run, run);
                 if (closing >= 0) {
                     out.append(line, i, closing + run);
                     i = closing + run;
@@ -237,16 +252,17 @@ public final class PageParser {
             }
             if (line.startsWith("[[", i)) {
                 int end = line.indexOf("]]", i + 2);
-                if (end >= 0) {
-                    WikiLink w = wikiLink(line.substring(i + 2, end), i, end + 2);
-                    out.append(w.rendered());
-                    if (!w.target().isEmpty()) {
-                        links.add(new Link(w.predicate(), w.target(),
-                                w.predicate() == null ? null : trailing(line.substring(end + 2)), ord));
-                    }
-                    i = end + 2;
-                    continue;
+                if (end < 0) {
+                    out.append(line, i, line.length());
+                    break;
                 }
+                WikiLink w = wikiLink(line.substring(i + 2, end), i, end + 2);
+                out.append(w.rendered());
+                if (!w.target().isEmpty()) {
+                    links.add(new Link(w.predicate(), w.target(), w.predicate() == null ? null : trailing(line, end + 2), ord));
+                }
+                i = end + 2;
+                continue;
             }
             out.append(c);
             i++;
@@ -262,22 +278,39 @@ public final class PageParser {
         return n;
     }
 
-    private static int findRun(String s, int from, int len) {
-        for (int i = from; i < s.length(); ) {
-            if (s.charAt(i) == '`') {
-                int n = runLength(s, i, '`');
-                if (n == len) {
-                    return i;
+    // backtick runs by length, so finding a closing run does not rescan the line
+    private static final class Runs {
+        private final Map<Integer, ArrayDeque<Integer>> starts = new HashMap<>();
+
+        Runs(String s) {
+            for (int i = 0; i < s.length(); ) {
+                if (s.charAt(i) == '`') {
+                    int n = runLength(s, i, '`');
+                    starts.computeIfAbsent(n, k -> new ArrayDeque<>()).add(i);
+                    i += n;
+                } else {
+                    i++;
                 }
-                i += n;
-            } else {
-                i++;
             }
         }
-        return -1;
+
+        // callers ask with growing from
+        int next(int from, int len) {
+            ArrayDeque<Integer> q = starts.get(len);
+            if (q == null) {
+                return -1;
+            }
+            while (!q.isEmpty() && q.peekFirst() < from) {
+                q.pollFirst();
+            }
+            return q.isEmpty() ? -1 : q.peekFirst();
+        }
     }
 
-    private static String trailing(String rest) {
+    // the locator ends at the next link
+    private static String trailing(String line, int from) {
+        int next = line.indexOf("[[", from);
+        String rest = line.substring(from, Math.min(next < 0 ? line.length() : next, from + MAX_LOCATOR));
         int i = 0;
         while (i < rest.length() && (Character.isWhitespace(rest.charAt(i)) || ",;:".indexOf(rest.charAt(i)) >= 0)) {
             i++;
