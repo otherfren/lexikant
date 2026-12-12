@@ -69,7 +69,9 @@ class MainTest {
         refused("--port", wiki.toString(), "--ontology", ONTOLOGY, "--port", "70000");
         Path file = Files.writeString(tmp.resolve("file"), "x");
         refused("--data", wiki.toString(), "--ontology", ONTOLOGY, "--data", file.resolve("sub").toString());
-        refused("unknown option: --verbose", wiki.toString(), "--ontology", ONTOLOGY, "--verbose");
+        refused("unknown option --verbose, see --help", wiki.toString(), "--ontology", ONTOLOGY, "--verbose");
+        refused("--ontology " + tmp.resolve("nope.yaml") + ": cannot read (NoSuchFileException)", wiki.toString(),
+                "--ontology", tmp.resolve("nope.yaml").toString());
         refused("--port needs a value", wiki.toString(), "--ontology", ONTOLOGY, "--port");
         refused("wiki directory", "--ontology", ONTOLOGY);
         refused("one wiki directory", wiki.toString(), wiki.toString(), "--ontology", ONTOLOGY);
@@ -106,9 +108,17 @@ class MainTest {
             Run r = run(wiki.toString(), "--ontology", ONTOLOGY, "--port", String.valueOf(taken.uri().getPort()),
                     "--data", tmp.resolve("data").toString());
             assertThat(r.code()).isEqualTo(1);
-            assertThat(r.err()).contains(String.valueOf(taken.uri().getPort()));
+            assertThat(r.err()).contains(String.valueOf(taken.uri().getPort())).contains("--port");
         } finally {
             other.close();
         }
+    }
+
+    @Test
+    void aNonLoopbackBindSaysThereIsNoAuthentication() {
+        assertThat(Main.exposure("0.0.0.0")).isEqualTo("listening on 0.0.0.0 without authentication");
+        assertThat(Main.exposure("127.0.0.1")).isNull();
+        assertThat(Main.exposure("::1")).isNull();
+        assertThat(Main.exposure("localhost")).isNull();
     }
 }

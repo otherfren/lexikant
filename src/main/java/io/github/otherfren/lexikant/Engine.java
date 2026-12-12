@@ -32,7 +32,7 @@ public final class Engine implements AutoCloseable {
 
     public static final class Locked extends RuntimeException {
         Locked(Path dataDir) {
-            super("data directory in use: " + dataDir);
+            super("data directory in use by another lexikant: " + dataDir + ", pass another --data");
         }
     }
 

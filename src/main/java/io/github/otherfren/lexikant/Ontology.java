@@ -57,7 +57,7 @@ public final class Ontology {
         try {
             text = Files.readString(file, StandardCharsets.UTF_8);
         } catch (IOException e) {
-            throw new Invalid("cannot read ontology " + file + ": " + e.getMessage());
+            throw new Invalid("cannot read (" + e.getClass().getSimpleName() + ")");
         }
         return parse(text);
     }

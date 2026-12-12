@@ -2,6 +2,8 @@ package io.github.otherfren.lexikant;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -77,8 +79,13 @@ public final class Main {
             http = HttpService.start(c.bind(), c.port(), new Tools(engine));
         } catch (IOException e) {
             engine.close();
-            err.println("lexikant: cannot listen on " + c.bind() + ":" + c.port() + ": " + rootMessage(e));
+            err.println("lexikant: cannot listen on " + c.bind() + ":" + c.port() + " (" + rootMessage(e)
+                    + "), pass another --port or --bind");
             return 1;
+        }
+        String exposure = exposure(c.bind());
+        if (exposure != null) {
+            err.println("lexikant: " + exposure);
         }
         WikiWatcher[] watcher = new WikiWatcher[1];
         Thread hook = new Thread(() -> {
@@ -127,7 +134,7 @@ public final class Main {
             int eq = a.indexOf('=');
             String name = eq < 0 ? a : a.substring(0, eq);
             if (!OPTIONS.contains(name)) {
-                throw new Refusal("unknown option: " + name);
+                throw new Refusal("unknown option " + name + ", see --help");
             }
             String value;
             if (eq >= 0) {
@@ -160,7 +167,7 @@ public final class Main {
         try {
             ontology = Ontology.load(Path.of(ontologyFile));
         } catch (Ontology.Invalid e) {
-            throw new Refusal(e.getMessage().lines().findFirst().orElse("invalid ontology"));
+            throw new Refusal("--ontology " + ontologyFile + ": " + e.getMessage().lines().findFirst().orElse("invalid"));
         }
         String lang = opts.get("--lang");
         if (lang != null && !lang.equals("de") && !lang.equals("en")) {
@@ -182,6 +189,18 @@ public final class Main {
                 : Path.of(wiki + ".lexikant");
         writable(data);
         return new Config(wiki, ontology, data, bind, port, lang);
+    }
+
+    // null on loopback
+    static String exposure(String bind) {
+        try {
+            if (InetAddress.getByName(bind).isLoopbackAddress()) {
+                return null;
+            }
+        } catch (UnknownHostException e) {
+            // HttpService has already resolved it
+        }
+        return "listening on " + bind + " without authentication";
     }
 
     private static void writable(Path data) {

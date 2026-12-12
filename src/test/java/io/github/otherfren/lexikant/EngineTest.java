@@ -199,6 +199,6 @@ class EngineTest {
     @Test
     void aSecondEngineOnTheSameDataDirectoryIsRefused() {
         assertThatThrownBy(() -> Engine.open(wiki, OntologyTest.fixture(), data, null))
-                .isInstanceOf(Engine.Locked.class).hasMessageContaining(data.toString());
+                .isInstanceOf(Engine.Locked.class).hasMessageContaining(data.toString()).hasMessageContaining("--data");
     }
 }
