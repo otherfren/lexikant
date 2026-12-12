@@ -53,4 +53,15 @@ class VaultReaderTest {
         assertThat(p.content()).contains("A�B");
         assertThat(p.frontMatter().get("type")).isEqualTo("x");
     }
+
+    @Test
+    void symlinksAreNotFollowed(@TempDir Path outside) throws Exception {
+        write("a/seite.md", "---\ntype: concept\n---\nText.");
+        Files.writeString(outside.resolve("geheim.md"), "draussen");
+        Files.createSymbolicLink(wiki.resolve("a/schleife"), wiki.resolve("a"));
+        Files.createSymbolicLink(wiki.resolve("raus"), outside);
+        Files.createSymbolicLink(wiki.resolve("geheim.md"), outside.resolve("geheim.md"));
+
+        assertThat(VaultReader.read(wiki)).extracting(Page::path).containsExactly("a/seite.md");
+    }
 }
