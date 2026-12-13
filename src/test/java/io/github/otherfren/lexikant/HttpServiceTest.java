@@ -36,6 +36,8 @@ class HttpServiceTest {
     private Engine engine;
     private HttpService http;
     private AccessLog log;
+    private final String key = ApiKey.generate();
+    private final ApiKey apiKey = ApiKey.of(key);
 
     @BeforeEach
     void setUp() throws Exception {
@@ -44,7 +46,7 @@ class HttpServiceTest {
         engine = Engine.open(wiki, OntologyTest.fixture(), tmp.resolve("data"), null);
         engine.rebuild();
         log = new AccessLog(tmp.resolve("log"), AccessLog.LIMIT, AccessLog.COUNT, problem -> {});
-        http = HttpService.start("127.0.0.1", 0, new Tools(engine), log);
+        http = HttpService.start("127.0.0.1", 0, new Tools(engine), log, apiKey);
     }
 
     @AfterEach
@@ -59,6 +61,17 @@ class HttpServiceTest {
                 .map(AccessLogTest::parse).toList();
     }
 
+    // a refusal's line is written after its response went out
+    private List<Map<String, String>> accessLines(int atLeast) throws IOException {
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        List<Map<String, String>> lines = accessLines();
+        while (lines.size() < atLeast && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+            lines = accessLines();
+        }
+        return lines;
+    }
+
     private Map<String, String> lastAccessLine() throws IOException {
         List<Map<String, String>> lines = accessLines();
         return lines.get(lines.size() - 1);
@@ -67,7 +80,8 @@ class HttpServiceTest {
     private McpSyncClient client() {
         URI uri = http.uri();
         return McpClient.sync(HttpClientStreamableHttpTransport
-                .builder(uri.getScheme() + "://" + uri.getAuthority()).endpoint(uri.getPath()).build())
+                .builder(uri.getScheme() + "://" + uri.getAuthority()).endpoint(uri.getPath())
+                .httpRequestCustomizer((b, method, u, body, ctx) -> b.header("Authorization", "Bearer " + key)).build())
                 .clientInfo(new Implementation("probe client", "9.9")).build();
     }
 
@@ -115,6 +129,9 @@ class HttpServiceTest {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json, text/event-stream")
                 .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (!headers.containsKey("Authorization")) {
+            b.header("Authorization", "Bearer " + key);
+        }
         headers.forEach(b::header);
         try (HttpClient c = HttpClient.newHttpClient()) {
             return c.send(b.build(), HttpResponse.BodyHandlers.ofString());
@@ -129,6 +146,7 @@ class HttpServiceTest {
 
     private HttpResponse<String> postRaw(String body) throws Exception {
         HttpRequest r = HttpRequest.newBuilder(http.uri())
+                .header("Authorization", "Bearer " + key)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json, text/event-stream")
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build();
@@ -156,7 +174,7 @@ class HttpServiceTest {
     void otherPathsAreNotServed() throws Exception {
         URI other = http.uri().resolve("/");
         try (HttpClient c = HttpClient.newHttpClient()) {
-            HttpResponse<String> r = c.send(HttpRequest.newBuilder(other).GET().build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> r = c.send(authorized(other).GET().build(), HttpResponse.BodyHandlers.ofString());
             assertThat(r.statusCode()).isEqualTo(404);
             assertThat(r.headers().firstValue("Server")).isEmpty();
         }
@@ -165,7 +183,7 @@ class HttpServiceTest {
     @Test
     void aTakenPortFailsToStart() {
         int port = http.uri().getPort();
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> HttpService.start("127.0.0.1", port, new Tools(engine), null))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> HttpService.start("127.0.0.1", port, new Tools(engine), log, apiKey))
                 .isInstanceOf(java.io.IOException.class);
     }
 
@@ -269,10 +287,10 @@ class HttpServiceTest {
         assertThat(lastAccessLine()).containsEntry("rpc", "nope/nope").containsEntry("status", "200").containsKey("error");
 
         try (HttpClient c = HttpClient.newHttpClient()) {
-            c.send(HttpRequest.newBuilder(http.uri().resolve("/x")).GET().build(), HttpResponse.BodyHandlers.ofString());
+            c.send(authorized(http.uri().resolve("/x")).GET().build(), HttpResponse.BodyHandlers.ofString());
             assertThat(lastAccessLine()).containsEntry("status", "404").containsEntry("http", "GET")
                     .containsEntry("path", "/x").containsKey("error");
-            c.send(HttpRequest.newBuilder(http.uri()).GET().build(), HttpResponse.BodyHandlers.ofString());
+            c.send(authorized(http.uri()).GET().build(), HttpResponse.BodyHandlers.ofString());
             assertThat(lastAccessLine()).containsEntry("status", "405").containsEntry("http", "GET");
         }
     }
@@ -291,7 +309,7 @@ class HttpServiceTest {
         java.util.Iterator<byte[]> body = java.util.stream.Stream.concat(
                 java.util.stream.Stream.of(toolCall("wiki_resolve", "{\"name\":\"").getBytes(StandardCharsets.UTF_8)),
                 java.util.stream.Stream.generate(() -> chunk).limit(32)).iterator();
-        HttpRequest req = HttpRequest.newBuilder(http.uri())
+        HttpRequest req = authorized(http.uri())
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json, text/event-stream")
                 .POST(HttpRequest.BodyPublishers.fromPublisher(HttpRequest.BodyPublishers.ofByteArrays(() -> body)))
@@ -316,7 +334,7 @@ class HttpServiceTest {
         log.close();
         Path dir = tmp.resolve("small");
         log = new AccessLog(dir, 300, 2, problems::add);
-        http = HttpService.start("127.0.0.1", 0, new Tools(engine), log);
+        http = HttpService.start("127.0.0.1", 0, new Tools(engine), log, apiKey);
         post(Map.of(), toolCall("wiki_props", "{}"));
         try (java.util.stream.Stream<Path> s = Files.list(dir)) {
             for (Path p : s.toList()) {
@@ -330,5 +348,107 @@ class HttpServiceTest {
             assertThat(r.body()).contains("\"isError\":false");
         }
         assertThat(problems).hasSize(1);
+    }
+
+    private HttpRequest.Builder authorized(URI uri) {
+        return HttpRequest.newBuilder(uri).header("Authorization", "Bearer " + key);
+    }
+
+    private static void assertUnauthorized(HttpResponse<String> r) {
+        assertThat(r.statusCode()).isEqualTo(401);
+        assertThat(r.headers().allValues("WWW-Authenticate")).containsExactly("Bearer");
+        assertThat(r.body().strip()).isEqualTo("unauthorized");
+    }
+
+    @Test
+    void everyRequestWithoutTheExactBearerKeyGets401() throws Exception {
+        int before = accessLines().size();
+        List<Map<String, String>> cases = List.of(
+                Map.of("Authorization", ""),
+                Map.of("Authorization", "Basic " + key),
+                Map.of("Authorization", key),
+                Map.of("Authorization", "Bearer " + ApiKey.generate()),
+                Map.of("Authorization", "Bearer " + ApiKeyTest.swapCase(key)),
+                Map.of("Authorization", "Bearer " + key + "x"),
+                Map.of("Authorization", "Bearer " + key + " x"),
+                Map.of("Authorization", "Bearer " + key + ",Bearer " + key));
+        for (Map<String, String> h : cases) {
+            assertUnauthorized(post(h));
+        }
+        HttpRequest noHeader = HttpRequest.newBuilder(http.uri()).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(toolCall("wiki_props", "{}"))).build();
+        HttpRequest inQuery = HttpRequest.newBuilder(URI.create(http.uri() + "?access_token=" + key + "&key=" + key))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(toolCall("wiki_props", "{}"))).build();
+        try (HttpClient c = HttpClient.newHttpClient()) {
+            assertUnauthorized(c.send(noHeader, HttpResponse.BodyHandlers.ofString()));
+            assertUnauthorized(c.send(inQuery, HttpResponse.BodyHandlers.ofString()));
+        }
+        List<Map<String, String>> all = accessLines(before + cases.size() + 2);
+        assertThat(all.subList(before, all.size())).hasSize(cases.size() + 2).allSatisfy(l -> assertThat(l)
+                .containsEntry("status", "401").containsEntry("error", "unauthorized").doesNotContainKey("rpc")
+                .doesNotContainKey("tool"));
+    }
+
+    @Test
+    void theSchemeIsCaseInsensitive() throws Exception {
+        assertThat(post(Map.of("Authorization", "bearer " + key)).statusCode()).isEqualTo(200);
+        assertThat(post(Map.of("Authorization", "BEARER " + key)).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void aClientWithoutTheKeyCannotInitialise() {
+        URI uri = http.uri();
+        try (McpSyncClient c = McpClient.sync(HttpClientStreamableHttpTransport
+                .builder(uri.getScheme() + "://" + uri.getAuthority()).endpoint(uri.getPath()).build()).build()) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(c::initialize).isInstanceOf(RuntimeException.class);
+        }
+    }
+
+    @Test
+    void authenticationComesBeforeOriginHostPathAndMethod() throws Exception {
+        assertUnauthorized(post(Map.of("Authorization", "Bearer wrong", "Origin", "http://evil.example")));
+        try (HttpClient c = HttpClient.newHttpClient()) {
+            for (String method : List.of("GET", "HEAD", "OPTIONS", "DELETE", "PUT", "TRACE")) {
+                for (String path : List.of("/mcp", "/", "/x", "/mcp/x")) {
+                    HttpResponse<String> r = c.send(HttpRequest.newBuilder(http.uri().resolve(path))
+                            .method(method, HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+                    assertThat(r.statusCode()).as(method + " " + path).isEqualTo(401);
+                }
+            }
+        }
+        assertThat(raw("POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 2\r\n\r\n{}"))
+                .startsWith("HTTP/1.1 401 ").contains("WWW-Authenticate: Bearer");
+        assertThat(raw("POST /mcp HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer " + key
+                + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 2\r\n\r\n{}"))
+                .startsWith("HTTP/1.1 421 ");
+        assertThat(raw("GET //mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).matches("(?s)HTTP/1.1 40[01] .*");
+        assertThat(raw("GET /%6dcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).matches("(?s)HTTP/1.1 40[01] .*");
+        assertThat(raw("GET /mcp HTTP/1.0\r\n\r\n")).matches("(?s)HTTP/1.[01] 401 .*");
+    }
+
+    @Test
+    void aRefusedRequestIsAnsweredWithoutReadingItsBody() throws Exception {
+        int length = HttpService.MAX_REQUEST - 10;
+        try (java.net.Socket s = new java.net.Socket("127.0.0.1", http.uri().getPort())) {
+            s.setSoTimeout(5000);
+            s.getOutputStream().write(("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: " + length + "\r\n\r\n{\"jsonrpc\"").getBytes(StandardCharsets.US_ASCII));
+            s.getOutputStream().flush();
+            String response = new String(s.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+            assertThat(response).startsWith("HTTP/1.1 401 ").contains("WWW-Authenticate: Bearer");
+        }
+        assertThat(accessLines(1).get(0)).containsEntry("status", "401").containsEntry("error", "unauthorized");
+    }
+
+    // the whole response; the server closes the connection
+    private String raw(String request) throws IOException {
+        try (java.net.Socket s = new java.net.Socket("127.0.0.1", http.uri().getPort())) {
+            s.setSoTimeout(5000);
+            s.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
+            s.getOutputStream().flush();
+            s.shutdownOutput();
+            return new String(s.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+        }
     }
 }

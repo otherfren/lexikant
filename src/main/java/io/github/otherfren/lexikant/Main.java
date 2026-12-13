@@ -87,7 +87,7 @@ public final class Main {
         }
         HttpService http;
         try {
-            http = HttpService.start(c.bind(), c.port(), new Tools(engine), access);
+            http = HttpService.start(c.bind(), c.port(), new Tools(engine), access, c.key());
         } catch (IOException e) {
             engine.close();
             access.close();

@@ -22,6 +22,7 @@ import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import jakarta.servlet.DispatcherType;
 import org.eclipse.jetty.ee11.servlet.FilterHolder;
 import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
@@ -51,7 +52,9 @@ public final class HttpService implements AutoCloseable {
         this.uri = uri;
     }
 
-    public static HttpService start(String bind, int port, Tools tools, AccessLog log) throws IOException {
+    public static HttpService start(String bind, int port, Tools tools, AccessLog log, ApiKey key) throws IOException {
+        Objects.requireNonNull(log, "log");
+        Objects.requireNonNull(key, "key");
         McpJsonMapper json = McpJsonDefaults.getMapper();
         HttpServletStatelessServerTransport transport = HttpServletStatelessServerTransport.builder()
                 .jsonMapper(new TracelessErrors(json))
@@ -81,9 +84,7 @@ public final class HttpService implements AutoCloseable {
         server.addConnector(connector);
         ServletContextHandler context = new ServletContextHandler();
         context.addServlet(transport, ENDPOINT);
-        if (log != null) {
-            context.addFilter(new FilterHolder(new AccessFilter(log, json)), "/*", EnumSet.of(DispatcherType.REQUEST));
-        }
+        context.addFilter(new FilterHolder(new AccessFilter(log, json, key)), "/*", EnumSet.of(DispatcherType.REQUEST));
         server.setHandler(context);
         try {
             server.start();

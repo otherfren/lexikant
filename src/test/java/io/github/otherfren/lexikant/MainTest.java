@@ -151,7 +151,8 @@ class MainTest {
     @Test
     void aTakenPortExitsWithOne() throws Exception {
         Engine other = Engine.open(wiki, OntologyTest.fixture(), tmp.resolve("other"), null);
-        try (HttpService taken = HttpService.start("127.0.0.1", 0, new Tools(other), null)) {
+        try (AccessLog otherLog = new AccessLog(tmp.resolve("otherlog"), AccessLog.LIMIT, AccessLog.COUNT, p -> {});
+             HttpService taken = HttpService.start("127.0.0.1", 0, new Tools(other), otherLog, ApiKey.of(ApiKey.generate()))) {
             Run r = run(wiki.toString(), "--ontology", ONTOLOGY, "--port", String.valueOf(taken.uri().getPort()),
                     "--data", tmp.resolve("data").toString());
             assertThat(r.code()).isEqualTo(1);

@@ -27,12 +27,15 @@ import java.nio.charset.StandardCharsets;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
 import org.eclipse.jetty.http.HttpStatus;
 
 // Sole writer of the access log: sees every request, refused ones included, and writes one line when it ends.
 // The tool handler only adds the result size, via the transport context.
+// Checks the API key first, before the body is read and before Origin, Host, path or method are judged.
 final class AccessFilter implements Filter {
 
     static final String KEY = "lexikant.access";
@@ -52,10 +55,12 @@ final class AccessFilter implements Filter {
 
     private final AccessLog log;
     private final McpJsonMapper json;
+    private final ApiKey key;
 
-    AccessFilter(AccessLog log, McpJsonMapper json) {
+    AccessFilter(AccessLog log, McpJsonMapper json, ApiKey key) {
         this.log = log;
         this.json = json;
+        this.key = key;
     }
 
     static McpTransportContext context(HttpServletRequest req) {
@@ -78,7 +83,14 @@ final class AccessFilter implements Filter {
         Capture res = new Capture((HttpServletResponse) sres);
         Map<?, ?> message = null;
         Throwable thrown = null;
+        boolean unauthorized = false;
         try {
+            Enumeration<String> auth = req.getHeaders("Authorization");
+            if (!key.permits(auth == null ? List.of() : Collections.list(auth))) {
+                unauthorized = true;
+                refuse(res);
+                return;
+            }
             HttpServletRequest forward = req;
             // A declared oversize is refused by the transport unread; only what it would read is buffered.
             if ("POST".equals(req.getMethod()) && req.getContentLengthLong() <= HttpService.MAX_REQUEST) {
@@ -94,7 +106,7 @@ final class AccessFilter implements Filter {
             throw e;
         } finally {
             try {
-                log.write(line(req, res, start, (System.nanoTime() - t0) / 1_000_000, message, entry, thrown));
+                log.write(line(req, res, start, (System.nanoTime() - t0) / 1_000_000, message, entry, thrown, unauthorized));
             } catch (RuntimeException e) {
                 log.write(new AccessLog.Line().add("ts", TS.format(start)).add("error", Engine.oneLine(e)).toString());
             }
@@ -102,7 +114,7 @@ final class AccessFilter implements Filter {
     }
 
     private String line(HttpServletRequest req, Capture res, ZonedDateTime start, long ms, Map<?, ?> message,
-                        Entry entry, Throwable thrown) {
+                        Entry entry, Throwable thrown, boolean unauthorized) {
         AccessLog.Line l = new AccessLog.Line().add("ts", TS.format(start)).add("ip", req.getRemoteAddr())
                 .add("xff", req.getHeader("X-Forwarded-For")).add("ua", req.getHeader("User-Agent"));
         if (!("POST".equals(req.getMethod()) && HttpService.ENDPOINT.equals(req.getRequestURI()))) {
@@ -134,7 +146,19 @@ final class AccessFilter implements Filter {
             l.add("result", entry.result).add("unit", entry.unit);
         }
         l.add("status", thrown == null ? res.getStatus() : 500).add("ms", ms);
-        return l.add("error", thrown == null ? res.error() : Engine.oneLine(thrown)).toString();
+        String error = unauthorized ? "unauthorized" : thrown == null ? res.error() : Engine.oneLine(thrown);
+        return l.add("error", error).toString();
+    }
+
+    // Closing the connection spares reading the unread body.
+    private static void refuse(HttpServletResponse res) throws IOException {
+        byte[] body = "unauthorized\n".getBytes(StandardCharsets.US_ASCII);
+        res.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        res.setHeader("WWW-Authenticate", "Bearer");
+        res.setHeader("Connection", "close");
+        res.setContentType("text/plain;charset=utf-8");
+        res.setContentLength(body.length);
+        res.getOutputStream().write(body);
     }
 
     private Map<?, ?> parse(byte[] body) {
