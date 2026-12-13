@@ -237,6 +237,18 @@ class HttpServiceTest {
     }
 
     @Test
+    void argumentsBeyondTheCapAreCounted() throws Exception {
+        StringBuilder args = new StringBuilder("{\"name\":\"norm\"");
+        for (int i = 0; i < 30; i++) {
+            args.append(",\"k").append(i).append("\":").append(i);
+        }
+        post(Map.of(), toolCall("wiki_resolve", args.append('}').toString()));
+        Map<String, String> l = lastAccessLine();
+        assertThat(l.keySet().stream().filter(k -> k.startsWith("arg."))).hasSize(AccessFilter.MAX_ARGS);
+        assertThat(l).containsEntry("args_omitted", "11");
+    }
+
+    @Test
     void anUnknownToolIsLoggedWithItsError() throws Exception {
         post(Map.of(), toolCall("wiki_nope", "{\"q\":\"x\"}"));
         assertThat(lastAccessLine()).containsEntry("tool", "wiki_nope").containsEntry("arg.q", "x").containsKey("error");
