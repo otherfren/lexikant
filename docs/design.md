@@ -66,11 +66,9 @@ lists in 68 front matter lines.
    compared as the resolver does, title pairs left to duplicate title); plain
    text under a declared predicate in front matter, so no edge (`text_relation`,
    `predicate=value`; none for a predicate flagged `text: true`, e.g. corporate
-   authors, or a navigation predicate); a typed link to its own page
-   (`self_link`, naming the predicate, no edge; plain self-links are dropped
-   silently); orphan (no incoming edge, a symmetric edge counts for both
-   ends, pages of type `meta` are exempt); broken front matter (also YAML
-   whose aliases expand past 10000 values).
+   authors, or a navigation predicate); orphan (no incoming edge, a symmetric
+   edge counts for both ends, pages of type `meta` are exempt); broken front
+   matter (also YAML whose aliases expand past 10000 values).
 
 ## Stores
 

@@ -142,18 +142,15 @@ class GraphBuilderTest {
     void selfLinksAreDropped() {
         Graph g = build(concept("a.md", "A", "[[A]] und [[a]]"));
         assertThat(g.edges()).isEmpty();
-        assertThat(findings(g, "self_link")).isEmpty();
+        assertThat(g.findings()).isEqualTo(build(concept("a.md", "A", "")).findings());
     }
 
     @Test
-    void typedSelfLinksAreReportedWithoutAnEdge() {
+    void typedSelfLinksAreDropped() {
         Graph g = build(page("a.md", "type: concept\ntitle: A\nis_a: \"[[A]]\"",
-                "[[A]] [[presupposes::a]] [[startpunkt::A]] [[derived_from::A]]"));
+                "[[presupposes::a]] [[startpunkt::A]]"));
         assertThat(g.edges()).isEmpty();
-        assertThat(findings(g, "self_link")).containsExactly(
-                new Finding("self_link", "a.md", "is_a"),
-                new Finding("self_link", "a.md", "presupposes"),
-                new Finding("self_link", "a.md", "derived_from"));
+        assertThat(g.findings()).isEqualTo(build(page("a.md", "type: concept\ntitle: A", "")).findings());
     }
 
     @Test
