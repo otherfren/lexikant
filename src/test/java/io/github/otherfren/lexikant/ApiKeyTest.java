@@ -106,6 +106,10 @@ class ApiKeyTest {
             "'01234567890123456\u0001789012345678901234', malformed",
             "'0123456789012345678901234567890123ä', malformed",
             "'0123456789012345678901234567890123\"', malformed",
+            "'abc=============================', too_short",
+            "'\u001f0123456789012345678901234567890123', malformed",
+            "'0123456789012345678901234567890123\u000b', malformed",
+            "'0123456789012345678901234567890123\f\n', malformed",
     })
     void aWeakKeyIsReplacedOwnerOnly(String old, String reason) throws IOException {
         Path file = Files.writeString(tmp.resolve("k"), old, StandardCharsets.UTF_8);

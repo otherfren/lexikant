@@ -83,8 +83,7 @@ final class ApiKey {
             replace(file, key);
             return new ApiKey(file, State.REPLACED, weak, null, key);
         }
-        return new ApiKey(file, State.LOADED, null, exposure(file),
-                new String(raw, StandardCharsets.ISO_8859_1).strip());
+        return new ApiKey(file, State.LOADED, null, exposure(file), trim(new String(raw, StandardCharsets.ISO_8859_1)));
     }
 
     static ApiKey of(String key) {
@@ -100,7 +99,7 @@ final class ApiKey {
     // null when acceptable
     private static String weakness(byte[] raw) {
         String text = new String(raw, StandardCharsets.ISO_8859_1);
-        String key = text.strip();
+        String key = trim(text);
         if (key.isEmpty()) {
             return "empty";
         }
@@ -110,7 +109,21 @@ final class ApiKey {
         if (!b64token(key)) {
             return "malformed";
         }
-        return key.length() < MIN_LENGTH ? "too_short" : null;
+        // padding carries no entropy
+        return key.replaceFirst("=+$", "").length() < MIN_LENGTH ? "too_short" : null;
+    }
+
+    // String.strip would also drop control characters around the key
+    private static String trim(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end && " \t\r\n".indexOf(s.charAt(start)) >= 0) {
+            start++;
+        }
+        while (end > start && " \t\r\n".indexOf(s.charAt(end - 1)) >= 0) {
+            end--;
+        }
+        return s.substring(start, end);
     }
 
     // RFC 6750 b64token, the syntax of a Bearer credential
