@@ -127,13 +127,12 @@ class ApiKeyTest {
         }
     }
 
+    // a mistyped path must not cost the user a file
     @Test
-    void anOversizedFileIsReplaced() throws IOException {
+    void anOversizedFileIsRefusedAndKept() throws IOException {
         Path file = Files.writeString(tmp.resolve("k"), "a".repeat(5000));
-        ApiKey k = ApiKey.load(file);
-        assertThat(k.state()).isEqualTo(ApiKey.State.REPLACED);
-        assertThat(k.reason()).isEqualTo("malformed");
-        assertThat(content(file).strip()).matches(GENERATED);
+        refused(file, "too large");
+        assertThat(content(file)).isEqualTo("a".repeat(5000));
     }
 
     @Test

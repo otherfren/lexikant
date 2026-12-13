@@ -74,6 +74,9 @@ final class ApiKey {
         } catch (IOException e) {
             throw refusal(file, "not readable, fix its permissions");
         }
+        if (raw.length > MAX_FILE) {
+            throw refusal(file, "too large for a key file, pass another path");
+        }
         String weak = weakness(raw);
         if (weak != null) {
             String key = generate();
@@ -96,9 +99,6 @@ final class ApiKey {
 
     // null when acceptable
     private static String weakness(byte[] raw) {
-        if (raw.length > MAX_FILE) {
-            return "malformed";
-        }
         String text = new String(raw, StandardCharsets.ISO_8859_1);
         String key = text.strip();
         if (key.isEmpty()) {
