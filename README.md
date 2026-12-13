@@ -15,7 +15,7 @@ The jar is `target/lexikant.jar`.
 ## Start
 
 ```
-java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--lang de|en]
+java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--lang de|en]
 ```
 
 | Parameter | Default | Meaning |
@@ -25,9 +25,12 @@ java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR
 | `--port N` | `8765` | HTTP port, `0` picks a free one |
 | `--bind ADDR` | `127.0.0.1` | listen address |
 | `--data DIR` | `<wiki-dir>.lexikant` | graph store and search index |
+| `--log DIR` | `<wiki-dir>.lexikant.log` | access log |
 | `--lang de\|en` | the pages' most frequent `lang` | search language |
 
 The data directory is disposable: every start rebuilds it, and it can be deleted while lexikant is stopped. Changed files in the wiki are picked up without a restart.
+
+The access log gets one `key=value` line per request: time, IP, `User-Agent`, client name, tool, arguments, result size, duration, status and error. It contains the search queries. Five files of 10 MB rotate, so it stays under 50 MB; follow it with `tail -F <log-dir>/access.0.log`.
 
 Memory: `-Xmx256m` serves a 3.7k-page wiki at about 480 MB RSS, rebuilds included; the default heap takes 0.8 to 1.2 GB.
 

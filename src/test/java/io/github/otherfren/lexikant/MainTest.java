@@ -40,6 +40,8 @@ class MainTest {
         assertThat(c.wikiDir()).isEqualTo(wiki.toAbsolutePath().normalize());
         assertThat(c.dataDir()).isEqualTo(tmp.resolve("wiki.lexikant").toAbsolutePath().normalize());
         assertThat(Files.isDirectory(c.dataDir())).isTrue();
+        assertThat(c.logDir()).isEqualTo(tmp.resolve("wiki.lexikant.log").toAbsolutePath().normalize());
+        assertThat(Files.isDirectory(c.logDir())).isTrue();
         assertThat(c.bind()).isEqualTo("127.0.0.1");
         assertThat(c.port()).isEqualTo(8765);
         assertThat(c.lang()).isNull();
@@ -51,7 +53,8 @@ class MainTest {
     void everyOption() {
         Path data = tmp.resolve("d");
         Main.Config c = Main.parse(new String[] {"--port=9000", "--ontology", ONTOLOGY, wiki + "/./", "--bind", "0.0.0.0",
-                "--data", data.toString(), "--lang", "en"});
+                "--data", data.toString(), "--lang", "en", "--log", tmp.resolve("l/../logs").toString()});
+        assertThat(c.logDir()).isEqualTo(tmp.resolve("logs").toAbsolutePath().normalize());
         assertThat(c.wikiDir()).isEqualTo(wiki.toAbsolutePath().normalize());
         assertThat(c.port()).isEqualTo(9000);
         assertThat(c.bind()).isEqualTo("0.0.0.0");
@@ -71,6 +74,9 @@ class MainTest {
         refused("--port", wiki.toString(), "--ontology", ONTOLOGY, "--port", "70000");
         Path file = Files.writeString(tmp.resolve("file"), "x");
         refused("--data", wiki.toString(), "--ontology", ONTOLOGY, "--data", file.resolve("sub").toString());
+        refused("--log not writable: " + file.resolve("sub"), wiki.toString(), "--ontology", ONTOLOGY,
+                "--log", file.resolve("sub").toString());
+        refused("--log needs a value", wiki.toString(), "--ontology", ONTOLOGY, "--log");
         refused("unknown option --verbose, see --help", wiki.toString(), "--ontology", ONTOLOGY, "--verbose");
         refused("--ontology " + tmp.resolve("nope.yaml") + ": cannot read (NoSuchFileException)", wiki.toString(),
                 "--ontology", tmp.resolve("nope.yaml").toString());
@@ -96,10 +102,19 @@ class MainTest {
     }
 
     @Test
+    void anUnwritableLogDirectoryExitsWithTwoNamingLog() throws IOException {
+        Path file = Files.writeString(tmp.resolve("file"), "x");
+        Run r = run(wiki.toString(), "--ontology", ONTOLOGY, "--data", tmp.resolve("data").toString(),
+                "--log", file.toString());
+        assertThat(r.code()).isEqualTo(2);
+        assertThat(r.err().strip()).doesNotContain("\n").isEqualTo("lexikant: --log not writable: " + file);
+    }
+
+    @Test
     void helpPrintsUsage() {
         Run r = run("--help");
         assertThat(r.code()).isZero();
-        assertThat(r.out()).contains("--ontology").contains("--port").contains("--data").contains("--lang");
+        assertThat(r.out()).contains("--ontology").contains("--port").contains("--data").contains("--lang").contains("--log");
         assertThat(r.out().lines().count()).isBetween(3L, 12L);
     }
 

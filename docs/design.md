@@ -10,7 +10,7 @@ BM25 index in Lucene, serves both read-only over MCP (HTTP), and rebuilds when
 files change. The wiki directory is the source of truth and is never written.
 
 ```
-java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--lang de|en]
+java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--lang de|en]
 ```
 
 ## Decisions
@@ -26,6 +26,7 @@ java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--da
 | Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. Watched while running (its directory, for its name, since editors replace by rename): a valid change is reloaded and rebuilt; an invalid or deleted file keeps the previous ontology and shows as `status.ontology_error` until a valid one is loaded. |
 | Deviations | Imported and reported through `wiki_health`, never a failed import. |
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
+| Access log | Sibling of the wiki: `<wiki-dir>.lexikant.log/`, `--log` overrides. See [Access log](#access-log). |
 | Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable: unopenable stores are wiped once. A lock file keeps a second instance out. |
 | Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. A directory the watcher cannot watch (permission, inotify limit) or a vanished wiki shows in `wiki_health` as `status.watch_error`. |
 | Tool names | Mirror moltrepublic's read tools. |
@@ -107,6 +108,27 @@ failed rebuild keeps the old state in both stores and reports its error in `wiki
 Query limits: at most 2000 characters; a hyphenated word is a phrase per field;
 regular expressions are searched as text; a fuzzy word expands to 10 terms; a query
 over Lucene's 1024 clauses is refused.
+
+## Access log
+
+One line per HTTP request in `<wiki-dir>.lexikant.log/access.N.log` (`--log` overrides; not
+inside the data directory, which is wiped when corrupt; not writable: refuse to start). Fields
+`key=value`, a value with anything but plain characters quoted with `\"`, `\\`, `\n` and
+`\uXXXX` escapes, so a line parses back and a value cannot forge a field or a line; values over
+300 characters are cut and named in `truncated`. Fields: `ts`, `ip` (the connection's; `xff`
+only reported), `ua`, `http`/`path` unless `POST /mcp`, `rpc`, `client`/`client_version`/`protocol`
+for `initialize`, `tool` and `arg.*` (at most 20) for `tools/call`, `result`/`unit` (bytes for
+`wiki_get`, else hits, docs, edges, candidates or items), `status`, `ms`, `error`.
+
+A servlet filter in front of the MCP servlet is the only writer, so refused requests (Origin,
+Host, size, malformed JSON, unknown path or method) and tool calls are seen by one mechanism. It
+buffers at most the 1 MiB limit of the body and replays it to the transport, and takes errors
+from the response (`sendError` reason, JSON-RPC error, tool `isError` text). The tool handler only
+adds the result size, through the transport context (`contextExtractor`).
+
+`java.util.logging.FileHandler` rotates five files of 10 MB, appending across restarts; it
+rotates after the record that reaches the limit, so a file exceeds it by at most one line. Each
+line is flushed on write. A failed write is reported once on stderr and never fails the call.
 
 ## MCP tools
 

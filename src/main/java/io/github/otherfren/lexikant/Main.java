@@ -26,7 +26,7 @@ public final class Main {
         }
     }
 
-    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, String bind, int port, String lang) {}
+    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, Path logDir, String bind, int port, String lang) {}
 
     static final String USAGE = """
             usage: java -jar lexikant.jar <wiki-dir> --ontology FILE [options]
@@ -35,9 +35,10 @@ public final class Main {
               --bind ADDR      listen address (default 127.0.0.1)
               --data DIR       disposable index directory (default <wiki-dir>.lexikant)
               --lang de|en     search language (default: the pages' most frequent lang)
+              --log DIR        access log, 5 x 10 MB (default <wiki-dir>.lexikant.log)
             Serves MCP over HTTP at /mcp.""";
 
-    private static final Set<String> OPTIONS = Set.of("--ontology", "--port", "--bind", "--data", "--lang");
+    private static final Set<String> OPTIONS = Set.of("--ontology", "--port", "--bind", "--data", "--lang", "--log");
     private static final Duration DEBOUNCE = Duration.ofMillis(500);
     // held strongly: java.util.logging forgets the level of a collected logger
     private static final java.util.logging.Logger LUCENE_VECTOR_LOG =
@@ -68,22 +69,32 @@ public final class Main {
         LUCENE_VECTOR_LOG.setLevel(Level.SEVERE);
         Logger log = LoggerFactory.getLogger(Main.class);
 
+        AccessLog access;
+        try {
+            access = AccessLog.open(c.logDir());
+        } catch (IOException | RuntimeException e) {
+            err.println("lexikant: --log not writable: " + c.logDir());
+            return 2;
+        }
         Engine engine;
         try {
             engine = Engine.open(c.wikiDir(), c.ontology(), c.dataDir(), c.lang());
         } catch (RuntimeException e) {
+            access.close();
             err.println("lexikant: " + e.getMessage());
             return 1;
         }
         HttpService http;
         try {
-            http = HttpService.start(c.bind(), c.port(), new Tools(engine), null);
+            http = HttpService.start(c.bind(), c.port(), new Tools(engine), access);
         } catch (IOException e) {
             engine.close();
+            access.close();
             err.println("lexikant: cannot listen on " + c.bind() + ":" + c.port() + " (" + rootMessage(e)
                     + "), pass another --port or --bind");
             return 1;
         }
+        log.info("event=started uri={} data={} log={}", http.uri(), c.dataDir(), c.logDir());
         String exposure = exposure(c.bind());
         if (exposure != null) {
             err.println("lexikant: " + exposure);
@@ -95,6 +106,7 @@ public final class Main {
             }
             http.close();
             engine.close();
+            access.close();
             log.info("event=stopped");
         }, "shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
@@ -189,8 +201,11 @@ public final class Main {
         String bind = opts.getOrDefault("--bind", "127.0.0.1");
         Path data = opts.containsKey("--data") ? Path.of(opts.get("--data")).toAbsolutePath().normalize()
                 : Path.of(wiki + ".lexikant");
-        writable(data);
-        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, bind, port, lang);
+        writable(data, "--data");
+        Path logDir = opts.containsKey("--log") ? Path.of(opts.get("--log")).toAbsolutePath().normalize()
+                : Path.of(wiki + ".lexikant.log");
+        writable(logDir, "--log");
+        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir, bind, port, lang);
     }
 
     // null on loopback
@@ -205,12 +220,12 @@ public final class Main {
         return "listening on " + bind + " without authentication";
     }
 
-    private static void writable(Path data) {
+    private static void writable(Path dir, String option) {
         try {
-            Files.createDirectories(data);
-            Files.delete(Files.createTempFile(data, ".probe", null));
+            Files.createDirectories(dir);
+            Files.delete(Files.createTempFile(dir, ".probe", null));
         } catch (IOException | SecurityException e) {
-            throw new Refusal("--data not writable: " + data);
+            throw new Refusal(option + " not writable: " + dir);
         }
     }
 
