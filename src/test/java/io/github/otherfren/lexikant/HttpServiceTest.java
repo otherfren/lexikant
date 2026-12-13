@@ -442,6 +442,30 @@ class HttpServiceTest {
         assertThat(accessLines(1).get(0)).containsEntry("status", "401").containsEntry("error", "unauthorized");
     }
 
+    @Test
+    void aRefusalNeitherWaitsForNorInvitesAnyBody() throws Exception {
+        String head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+        for (String rest : List.of("Content-Length: 1073741824\r\n\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n10\r\n{\"jsonrpc\":\"2.0\"\r\n",
+                "Expect: 100-continue\r\nContent-Length: 1000\r\n\r\n",
+                "Authorization: Bearer wrong\r\nContent-Length: 1073741824\r\n\r\n")) {
+            try (java.net.Socket s = new java.net.Socket("127.0.0.1", http.uri().getPort())) {
+                s.setSoTimeout(5000);
+                s.getOutputStream().write((head + rest).getBytes(StandardCharsets.US_ASCII));
+                s.getOutputStream().flush();
+                String response = new String(s.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+                assertThat(response).as(rest).startsWith("HTTP/1.1 401 ").doesNotContain("100 Continue");
+            }
+        }
+    }
+
+    @Test
+    void twoAuthorizationHeadersAreRefusedEvenWhenBothAreRight() throws Exception {
+        assertThat(raw("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + key + "\r\nAuthorization: Bearer "
+                + key + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+                + "Content-Length: 2\r\n\r\n{}")).startsWith("HTTP/1.1 401 ");
+    }
+
     // the whole response; the server closes the connection
     private String raw(String request) throws IOException {
         try (java.net.Socket s = new java.net.Socket("127.0.0.1", http.uri().getPort())) {
