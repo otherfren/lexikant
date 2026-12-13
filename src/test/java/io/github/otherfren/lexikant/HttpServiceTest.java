@@ -401,7 +401,8 @@ class HttpServiceTest {
         URI uri = http.uri();
         try (McpSyncClient c = McpClient.sync(HttpClientStreamableHttpTransport
                 .builder(uri.getScheme() + "://" + uri.getAuthority()).endpoint(uri.getPath()).build()).build()) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(c::initialize).isInstanceOf(RuntimeException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(c::initialize).hasRootCauseInstanceOf(
+                    io.modelcontextprotocol.client.transport.McpHttpClientTransportAuthorizationException.class);
         }
     }
 
@@ -422,9 +423,9 @@ class HttpServiceTest {
         assertThat(raw("POST /mcp HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer " + key
                 + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 2\r\n\r\n{}"))
                 .startsWith("HTTP/1.1 421 ");
-        assertThat(raw("GET //mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).matches("(?s)HTTP/1.1 40[01] .*");
-        assertThat(raw("GET /%6dcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).matches("(?s)HTTP/1.1 40[01] .*");
-        assertThat(raw("GET /mcp HTTP/1.0\r\n\r\n")).matches("(?s)HTTP/1.[01] 401 .*");
+        assertThat(raw("GET //mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).startsWith("HTTP/1.1 400 ");
+        assertThat(raw("GET /%6dcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).startsWith("HTTP/1.1 401 ");
+        assertThat(raw("GET /mcp HTTP/1.0\r\n\r\n")).startsWith("HTTP/1.1 401 ");
     }
 
     @Test
