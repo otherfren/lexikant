@@ -4,6 +4,7 @@ package io.github.otherfren.lexikant;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.net.InetAddress;
+import java.net.URI;
 import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -69,6 +70,7 @@ public final class Main {
         }
         LUCENE_VECTOR_LOG.setLevel(Level.SEVERE);
         Logger log = LoggerFactory.getLogger(Main.class);
+        keyNotices(c.key()).forEach(log::warn);
 
         AccessLog access;
         try {
@@ -95,7 +97,7 @@ public final class Main {
                     + "), pass another --port or --bind");
             return 1;
         }
-        log.info("event=started uri={} data={} log={}", http.uri(), c.dataDir(), c.logDir());
+        log.info(startedLine(http.uri(), c));
         String exposure = exposure(c.bind());
         if (exposure != null) {
             err.println("lexikant: " + exposure);
@@ -212,6 +214,26 @@ public final class Main {
         return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir, bind, port, lang, key);
     }
 
+    static String startedLine(URI uri, Config c) {
+        return new AccessLog.Line().add("event", "started").add("uri", uri.toString())
+                .add("data", c.dataDir().toString()).add("log", c.logDir().toString())
+                .add("key_file", c.key().file().toString())
+                .add("key_state", c.key().state().name().toLowerCase(Locale.ROOT)).toString();
+    }
+
+    static List<String> keyNotices(ApiKey key) {
+        List<String> notices = new ArrayList<>();
+        if (key.state() == ApiKey.State.REPLACED) {
+            notices.add(new AccessLog.Line().add("event", "key_replaced").add("key_file", key.file().toString())
+                    .add("reason", key.reason()).toString());
+        }
+        if (key.exposed() != null) {
+            notices.add(new AccessLog.Line().add("event", "key_exposed").add("key_file", key.file().toString())
+                    .add("perms", key.exposed()).toString());
+        }
+        return notices;
+    }
+
     // null on loopback
     static String exposure(String bind) {
         try {
@@ -221,7 +243,7 @@ public final class Main {
         } catch (UnknownHostException e) {
             // HttpService has already resolved it
         }
-        return "listening on " + bind + " without authentication";
+        return "listening on " + bind + " without TLS: the API key and all traffic go unencrypted";
     }
 
     private static void writable(Path dir, String option) {

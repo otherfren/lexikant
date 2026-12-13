@@ -7,9 +7,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -163,10 +167,65 @@ class MainTest {
     }
 
     @Test
-    void aNonLoopbackBindSaysThereIsNoAuthentication() {
-        assertThat(Main.exposure("0.0.0.0")).isEqualTo("listening on 0.0.0.0 without authentication");
+    void aNonLoopbackBindSaysTrafficIsNotEncrypted() {
+        assertThat(Main.exposure("0.0.0.0"))
+                .isEqualTo("listening on 0.0.0.0 without TLS: the API key and all traffic go unencrypted");
         assertThat(Main.exposure("127.0.0.1")).isNull();
         assertThat(Main.exposure("::1")).isNull();
         assertThat(Main.exposure("localhost")).isNull();
+    }
+
+    @Test
+    void theStartedLineNamesTheKeyFileAndItsState() throws IOException {
+        Path keyFile = tmp.resolve("my keys/k");
+        Main.Config c = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file", keyFile.toString()});
+        String key = Files.readString(keyFile).strip();
+        String line = Main.startedLine(URI.create("http://127.0.0.1:1/mcp"), c);
+        assertThat(AccessLogTest.parse(line)).containsEntry("event", "started").containsEntry("uri", "http://127.0.0.1:1/mcp")
+                .containsEntry("data", c.dataDir().toString()).containsEntry("log", c.logDir().toString())
+                .containsEntry("key_file", keyFile.toString()).containsEntry("key_state", "created");
+        assertThat(line).doesNotContain(key);
+
+        Main.Config again = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file", keyFile.toString()});
+        assertThat(AccessLogTest.parse(Main.startedLine(URI.create("http://127.0.0.1:1/mcp"), again)))
+                .containsEntry("key_state", "loaded");
+        assertThat(Main.keyNotices(again.key())).isEmpty();
+    }
+
+    @Test
+    void aReplacedKeyIsReportedOnceWithoutAnyKey() throws IOException {
+        Path keyFile = Files.writeString(tmp.resolve("k"), "too-short-to-keep");
+        Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-------"));
+        Main.Config c = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file", keyFile.toString()});
+        String key = Files.readString(keyFile).strip();
+        assertThat(AccessLogTest.parse(Main.startedLine(URI.create("http://127.0.0.1:1/mcp"), c)))
+                .containsEntry("key_state", "replaced");
+        List<String> notices = Main.keyNotices(c.key());
+        assertThat(notices).hasSize(1);
+        assertThat(AccessLogTest.parse(notices.get(0))).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "event", "key_replaced", "key_file", keyFile.toString(), "reason", "too_short"));
+        assertThat(notices.get(0)).doesNotContain(key).doesNotContain("too-short-to-keep");
+    }
+
+    @Test
+    void aKeyReadableByOthersIsReportedOnce() throws IOException {
+        String key = ApiKey.generate();
+        Path keyFile = Files.writeString(tmp.resolve("k"), key + "\n");
+        Files.setPosixFilePermissions(keyFile, PosixFilePermissions.fromString("rw-r--r--"));
+        Main.Config c = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file", keyFile.toString()});
+        List<String> notices = Main.keyNotices(c.key());
+        assertThat(notices).hasSize(1);
+        assertThat(AccessLogTest.parse(notices.get(0))).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "event", "key_exposed", "key_file", keyFile.toString(), "perms", "rw-r--r--"));
+        assertThat(notices.get(0)).doesNotContain(key);
+    }
+
+    @Test
+    void keyFileParsesInBothForms() {
+        Path k = tmp.resolve("a.key");
+        assertThat(Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file=" + k}).key().file())
+                .isEqualTo(k.toAbsolutePath().normalize());
+        assertThat(Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file", k.toString()}).key().state())
+                .isEqualTo(ApiKey.State.LOADED);
     }
 }
