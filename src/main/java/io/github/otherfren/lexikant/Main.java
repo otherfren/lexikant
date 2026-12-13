@@ -77,7 +77,7 @@ public final class Main {
         }
         HttpService http;
         try {
-            http = HttpService.start(c.bind(), c.port(), new Tools(engine));
+            http = HttpService.start(c.bind(), c.port(), new Tools(engine), null);
         } catch (IOException e) {
             engine.close();
             err.println("lexikant: cannot listen on " + c.bind() + ":" + c.port() + " (" + rootMessage(e)

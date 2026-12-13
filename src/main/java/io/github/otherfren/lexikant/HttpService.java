@@ -17,9 +17,13 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import jakarta.servlet.DispatcherType;
+import org.eclipse.jetty.ee11.servlet.FilterHolder;
 import org.eclipse.jetty.ee11.servlet.ServletContextHandler;
 import org.eclipse.jetty.server.HttpConfiguration;
 import org.eclipse.jetty.server.HttpConnectionFactory;
@@ -47,13 +51,14 @@ public final class HttpService implements AutoCloseable {
         this.uri = uri;
     }
 
-    public static HttpService start(String bind, int port, Tools tools) throws IOException {
+    public static HttpService start(String bind, int port, Tools tools, AccessLog log) throws IOException {
         McpJsonMapper json = McpJsonDefaults.getMapper();
         HttpServletStatelessServerTransport transport = HttpServletStatelessServerTransport.builder()
                 .jsonMapper(new TracelessErrors(json))
                 .messageEndpoint(ENDPOINT)
                 .securityValidator(validator(bind))
                 .maxRequestSize(MAX_REQUEST)
+                .contextExtractor(AccessFilter::context)
                 .build();
         McpServer.StatelessSyncSpecification spec = McpServer.sync(transport)
                 .serverInfo("lexikant", version())
@@ -62,7 +67,7 @@ public final class HttpService implements AutoCloseable {
         for (Tools.Def d : tools.defs()) {
             Tool tool = Tool.builder().name(d.name()).description(d.description()).inputSchema(d.schema())
                     .annotations(READ_ONLY).build();
-            spec.toolCall(tool, (ctx, req) -> call(json, d, req.arguments()));
+            spec.toolCall(tool, (ctx, req) -> call(json, d, req.arguments(), AccessFilter.entry(ctx)));
         }
         McpStatelessSyncServer mcp = spec.build();
 
@@ -76,6 +81,9 @@ public final class HttpService implements AutoCloseable {
         server.addConnector(connector);
         ServletContextHandler context = new ServletContextHandler();
         context.addServlet(transport, ENDPOINT);
+        if (log != null) {
+            context.addFilter(new FilterHolder(new AccessFilter(log, json)), "/*", EnumSet.of(DispatcherType.REQUEST));
+        }
         server.setHandler(context);
         try {
             server.start();
@@ -152,9 +160,14 @@ public final class HttpService implements AutoCloseable {
         }
     }
 
-    private static CallToolResult call(McpJsonMapper json, Tools.Def d, Map<String, Object> args) {
+    private static CallToolResult call(McpJsonMapper json, Tools.Def d, Map<String, Object> args,
+                                       AccessFilter.Entry entry) {
         try {
-            String text = json.writeValueAsString(d.handler().apply(args == null ? Map.of() : args));
+            Map<String, Object> reply = d.handler().apply(args == null ? Map.of() : args);
+            if (entry != null) {
+                resultSize(d.name(), reply, entry);
+            }
+            String text = json.writeValueAsString(reply);
             return CallToolResult.builder().addTextContent(text).isError(false).build();
         } catch (Tools.Failure f) {
             return CallToolResult.builder().addTextContent(f.getMessage()).isError(true).build();
@@ -162,6 +175,29 @@ public final class HttpService implements AutoCloseable {
             LOG.error("event=tool_failed tool={} error=\"{}\"", d.name(), Engine.oneLine(e));
             return CallToolResult.builder().addTextContent("internal error").isError(true).build();
         }
+    }
+
+    private static void resultSize(String tool, Map<String, Object> reply, AccessFilter.Entry entry) {
+        switch (tool) {
+            case "wiki_get" -> entry.result(((String) reply.get("content")).getBytes(StandardCharsets.UTF_8).length, "bytes");
+            case "wiki_search" -> entry.result(size(reply, "hits"), "hits");
+            case "wiki_list", "wiki_neighbors" -> entry.result(size(reply, "docs"), "docs");
+            case "wiki_links" -> entry.result(size(reply, "edges"), "edges");
+            case "wiki_resolve" -> entry.result(size(reply, "candidates"), "candidates");
+            case "wiki_props" -> entry.result(size(reply, "keys") + size(reply, "predicates"), "items");
+            case "wiki_health" -> {
+                long items = size(reply, "dangling") + size(reply, "orphans");
+                for (Object g : (List<?>) reply.get("findings")) {
+                    items += ((List<?>) ((Map<?, ?>) g).get("items")).size();
+                }
+                entry.result(items, "items");
+            }
+            default -> { }
+        }
+    }
+
+    private static int size(Map<String, Object> reply, String key) {
+        return ((List<?>) reply.get(key)).size();
     }
 
     private static String version() {
