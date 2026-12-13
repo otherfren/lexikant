@@ -10,7 +10,7 @@ BM25 index in Lucene, serves both read-only over MCP (HTTP), and rebuilds when
 files change. The wiki directory is the source of truth and is never written.
 
 ```
-java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--lang de|en]
+java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--key-file FILE] [--lang de|en]
 ```
 
 ## Decisions
@@ -22,10 +22,11 @@ java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--da
 | Graph store | H2, embedded, file-based. |
 | Search | Lucene directly (BM25 is its default similarity). H2 full-text is not used. |
 | MCP | Official Java SDK, fixed tools, read-only, no free-form query tool. |
-| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default; there is no authentication, and a non-loopback bind says so at start-up. Requests with an `Origin` header are refused; on loopback the `Host` must be a loopback name (DNS rebinding). Requests are capped at 1 MiB. |
+| Transport | HTTP, one process and port per wiki. Stateless servlet transport of the SDK in embedded Jetty. Binds `127.0.0.1` by default. Every request needs the API key, see [API key](#api-key). No TLS: a non-loopback bind warns at start-up that the key and all traffic go unencrypted. Requests with an `Origin` header are refused; on loopback the `Host` must be a loopback name (DNS rebinding). Requests are capped at 1 MiB. |
 | Ontology | A schema file named explicitly with `--ontology`, mandatory; no lookup in the wiki, so it is never ambiguous which one applies. Missing or unparsable: refuse to start. Format: moltrepublic issue #21. Watched while running (its directory, for its name, since editors replace by rename): a valid change is reloaded and rebuilt; an invalid or deleted file keeps the previous ontology and shows as `status.ontology_error` until a valid one is loaded. |
 | Deviations | Imported and reported through `wiki_health`, never a failed import. |
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
+| API key | Sibling of the wiki: `<wiki-dir>.lexikant.key`, `--key-file` overrides. See [API key](#api-key). |
 | Access log | Sibling of the wiki: `<wiki-dir>.lexikant.log/`, `--log` overrides. See [Access log](#access-log). |
 | Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable: unopenable stores are wiped once. A lock file keeps a second instance out. |
 | Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. A directory the watcher cannot watch (permission, inotify limit) or a vanished wiki shows in `wiki_health` as `status.watch_error`. |
@@ -107,6 +108,35 @@ Query limits: at most 2000 characters; a hyphenated word is a phrase per field;
 regular expressions are searched as text; a fuzzy word expands to 10 terms; a query
 over Lucene's 1024 clauses is refused.
 
+## API key
+
+One key per instance in `<wiki-dir>.lexikant.key` (`--key-file` overrides). Missing: 32
+`SecureRandom` bytes, URL-safe base64 without padding, created exclusively with mode `600` (its
+new parent directories `700`). A key of at least 32 characters (padding not counted) on one line,
+in RFC 6750 `b64token` syntax, is used as is and never rewritten. Anything else (empty, shorter,
+several lines, whitespace or control characters inside) is replaced by a generated key through
+a `600` temp file in the same directory and an atomic rename. Refused at start (exit 2, naming
+`--key-file`): a symlink, a directory or other non-regular file, an unreadable file, a file
+over 4 KiB (likely a wrong path), a file that cannot be created or replaced. A file readable by
+group or others is used with a warning. Rotation: stop, delete the file, start.
+
+Start-up reports `key_file` and `key_state` (`created`, `loaded`, `replaced`) in the `started`
+line on stderr, plus `event=key_replaced` with the reason or `event=key_exposed` with the
+permissions. No line ever contains the key.
+
+`AccessFilter` checks `Authorization: Bearer <key>` before anything else: before the body is
+read and before Origin, Host, path and method. The scheme is case-insensitive (RFC 9110), the
+key is not; exactly one `Authorization` header, one or more spaces after the scheme. Only the
+key's SHA-256 is kept, and the presented credential's digest is compared with
+`MessageDigest.isEqual`, so the time taken does not depend on the key or its length. A refusal
+is `401` with `WWW-Authenticate: Bearer` and `Connection: close`, logged as `status=401
+error=unauthorized`. The header is never logged; the query string is not either.
+
+The key protects against anyone who reaches the port without it. It does not protect a key or
+traffic on the wire (no TLS), nor against a local user who can read the key file or the
+client's configuration. Requests Jetty rejects as malformed (`400`, `431`) never reach the
+filter and serve nothing.
+
 ## Access log
 
 One line per HTTP request in `<wiki-dir>.lexikant.log/access.N.log` (`--log` overrides; not
@@ -118,7 +148,7 @@ only reported), `ua`, `http`/`path` unless `POST /mcp`, `rpc`, `client`/`client_
 for `initialize`, `tool` and `arg.*` (at most 20) for `tools/call`, `result`/`unit` (bytes for
 `wiki_get`, else hits, docs, edges, candidates or items), `status`, `ms`, `error`.
 
-A servlet filter in front of the MCP servlet is the only writer, so refused requests (Origin,
+A servlet filter in front of the MCP servlet is the only writer, so refused requests (key, Origin,
 Host, size, malformed JSON, unknown path or method) and tool calls are seen by one mechanism. It
 buffers at most the 1 MiB limit of the body and replays it to the transport, and takes errors
 from the response (`sendError` reason, JSON-RPC error, tool `isError` text). The tool handler only
@@ -148,5 +178,5 @@ revisions and semantic models.
 
 ## Out of scope for now
 
-Embeddings and hybrid search, writing to the wiki, authentication, stdio
+Embeddings and hybrid search, writing to the wiki, TLS, users or several keys, stdio
 transport, RDF export.

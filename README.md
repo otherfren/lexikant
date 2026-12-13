@@ -15,7 +15,7 @@ The jar is `target/lexikant.jar`.
 ## Start
 
 ```
-java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--lang de|en]
+java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--key-file FILE] [--lang de|en]
 ```
 
 | Parameter | Default | Meaning |
@@ -26,6 +26,7 @@ java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR
 | `--bind ADDR` | `127.0.0.1` | listen address |
 | `--data DIR` | `<wiki-dir>.lexikant` | graph store and search index |
 | `--log DIR` | `<wiki-dir>.lexikant.log` | access log |
+| `--key-file FILE` | `<wiki-dir>.lexikant.key` | API key, generated with mode `600` if missing |
 | `--lang de\|en` | the pages' most frequent `lang` | search language |
 
 The data directory is disposable: every start rebuilds it, and it can be deleted while lexikant is stopped. Changed files in the wiki are picked up without a restart.
@@ -36,11 +37,13 @@ Memory: `-Xmx256m` serves a 3.7k-page wiki at about 480 MB RSS, rebuilds include
 
 ## Connect
 
-The endpoint is `http://127.0.0.1:8765/mcp` (streamable HTTP).
+The endpoint is `http://127.0.0.1:8765/mcp` (streamable HTTP). Every request needs `Authorization: Bearer <key>`, `<key>` being the content of the key file:
 
 ```
-claude mcp add --transport http lexikant http://127.0.0.1:8765/mcp
+claude mcp add --transport http lexikant http://127.0.0.1:8765/mcp --header "Authorization: Bearer <key>"
 ```
+
+Claude Code stores the header in its configuration. To rotate the key: stop lexikant, delete the key file, start, and update the client. A key file with less than 32 characters is replaced by a generated key at start.
 
 ## Tools
 
@@ -53,7 +56,7 @@ claude mcp add --transport http lexikant http://127.0.0.1:8765/mcp
 - `wiki_props`: front-matter keys and predicates in use, against the ontology
 - `wiki_health`: ontology findings and index status; one `kind` pages with `cursor`
 
-There is no authentication: whoever reaches the port reads the wiki.
+The key keeps out whoever reaches the port without it; there is no TLS, so on a non-loopback `--bind` the key and all traffic cross the network unencrypted.
 
 ## License
 
