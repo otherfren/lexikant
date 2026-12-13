@@ -20,7 +20,8 @@ import org.slf4j.LoggerFactory;
 // One key=value line per request, rotated by FileHandler: count files of limit bytes, appended across restarts.
 public final class AccessLog implements AutoCloseable {
 
-    static final long LIMIT = 10_000_000;
+    // FileHandler rotates after the line that crosses the limit; the slack keeps five files under 50 MB.
+    static final long LIMIT = 9_900_000;
     static final int COUNT = 5;
     static final int MAX_VALUE = 300;
     static final String NEWEST = "access.0.log";
