@@ -26,7 +26,7 @@ public final class Main {
         }
     }
 
-    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, Path logDir, String bind, int port, String lang) {}
+    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, Path logDir, String bind, int port, String lang, ApiKey key) {}
 
     static final String USAGE = """
             usage: java -jar lexikant.jar <wiki-dir> --ontology FILE [options]
@@ -36,9 +36,10 @@ public final class Main {
               --data DIR       disposable index directory (default <wiki-dir>.lexikant)
               --lang de|en     search language (default: the pages' most frequent lang)
               --log DIR        access log, 5 x 10 MB (default <wiki-dir>.lexikant.log)
-            Serves MCP over HTTP at /mcp.""";
+              --key-file FILE  API key, generated if missing or weak (default <wiki-dir>.lexikant.key)
+            Serves MCP over HTTP at /mcp; every request needs Authorization: Bearer <key>.""";
 
-    private static final Set<String> OPTIONS = Set.of("--ontology", "--port", "--bind", "--data", "--lang", "--log");
+    private static final Set<String> OPTIONS = Set.of("--ontology", "--port", "--bind", "--data", "--lang", "--log", "--key-file");
     private static final Duration DEBOUNCE = Duration.ofMillis(500);
     // held strongly: java.util.logging forgets the level of a collected logger
     private static final java.util.logging.Logger LUCENE_VECTOR_LOG =
@@ -205,7 +206,10 @@ public final class Main {
         Path logDir = opts.containsKey("--log") ? Path.of(opts.get("--log")).toAbsolutePath().normalize()
                 : Path.of(wiki + ".lexikant.log");
         writable(logDir, "--log");
-        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir, bind, port, lang);
+        Path keyFile = opts.containsKey("--key-file") ? Path.of(opts.get("--key-file")).toAbsolutePath().normalize()
+                : Path.of(wiki + ".lexikant.key");
+        ApiKey key = ApiKey.load(keyFile);
+        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir, bind, port, lang, key);
     }
 
     // null on loopback

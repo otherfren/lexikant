@@ -47,13 +47,27 @@ class MainTest {
         assertThat(c.lang()).isNull();
         assertThat(c.ontology().types()).containsKey("concept");
         assertThat(c.ontologyFile()).isEqualTo(Path.of(ONTOLOGY).toAbsolutePath().normalize());
+        assertThat(c.key().file()).isEqualTo(tmp.resolve("wiki.lexikant.key").toAbsolutePath().normalize());
+        assertThat(c.key().state()).isEqualTo(ApiKey.State.CREATED);
+        assertThat(Files.isRegularFile(c.key().file())).isTrue();
+    }
+
+    @Test
+    void aSecondParseLoadsTheKeyCreatedByTheFirst() throws IOException {
+        Main.Config first = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY});
+        String key = Files.readString(first.key().file()).strip();
+        Main.Config second = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY});
+        assertThat(second.key().state()).isEqualTo(ApiKey.State.LOADED);
+        assertThat(second.key().permits(java.util.List.of("Bearer " + key))).isTrue();
     }
 
     @Test
     void everyOption() {
         Path data = tmp.resolve("d");
         Main.Config c = Main.parse(new String[] {"--port=9000", "--ontology", ONTOLOGY, wiki + "/./", "--bind", "0.0.0.0",
-                "--data", data.toString(), "--lang", "en", "--log", tmp.resolve("l/../logs").toString()});
+                "--data", data.toString(), "--lang", "en", "--log", tmp.resolve("l/../logs").toString(),
+                "--key-file", tmp.resolve("k/../keys/my.key").toString()});
+        assertThat(c.key().file()).isEqualTo(tmp.resolve("keys/my.key").toAbsolutePath().normalize());
         assertThat(c.logDir()).isEqualTo(tmp.resolve("logs").toAbsolutePath().normalize());
         assertThat(c.wikiDir()).isEqualTo(wiki.toAbsolutePath().normalize());
         assertThat(c.port()).isEqualTo(9000);
@@ -82,6 +96,11 @@ class MainTest {
                 "--ontology", tmp.resolve("nope.yaml").toString());
         refused("--port needs a value", wiki.toString(), "--ontology", ONTOLOGY, "--port");
         refused("wiki directory", "--ontology", ONTOLOGY);
+        refused("--key-file needs a value", wiki.toString(), "--ontology", ONTOLOGY, "--key-file");
+        refused("--key-file " + tmp.resolve("wiki") + ": not a regular file", wiki.toString(), "--ontology", ONTOLOGY,
+                "--key-file", wiki.toString());
+        refused("--key-file " + file.resolve("k") + ": cannot write", wiki.toString(), "--ontology", ONTOLOGY,
+                "--key-file", file.resolve("k").toString());
         refused("one wiki directory", wiki.toString(), wiki.toString(), "--ontology", ONTOLOGY);
     }
 
@@ -111,10 +130,21 @@ class MainTest {
     }
 
     @Test
+    void anUnusableKeyFileExitsWithTwoNamingKeyFile() throws IOException {
+        Path dir = Files.createDirectory(tmp.resolve("keydir"));
+        Run r = run(wiki.toString(), "--ontology", ONTOLOGY, "--data", tmp.resolve("data").toString(),
+                "--log", tmp.resolve("log").toString(), "--key-file", dir.toString());
+        assertThat(r.code()).isEqualTo(2);
+        assertThat(r.err().strip()).doesNotContain("\n").startsWith("lexikant: --key-file " + dir + ": ");
+        assertThat(r.out()).isEmpty();
+    }
+
+    @Test
     void helpPrintsUsage() {
         Run r = run("--help");
         assertThat(r.code()).isZero();
-        assertThat(r.out()).contains("--ontology").contains("--port").contains("--data").contains("--lang").contains("--log");
+        assertThat(r.out()).contains("--ontology").contains("--port").contains("--data").contains("--lang").contains("--log")
+                .contains("--key-file");
         assertThat(r.out().lines().count()).isBetween(3L, 12L);
     }
 
