@@ -148,6 +148,15 @@ public final class Ontology {
         return predicates;
     }
 
+    // null unless predicates are declared and none sets a flag: loads fine but loses locators and text values
+    public String warning() {
+        if (predicates.isEmpty() || predicates.values().stream().anyMatch(p -> p.sameType() || p.symmetric()
+                || p.transitive() || p.navigation() || p.locator() || p.text())) {
+            return null;
+        }
+        return "no predicate sets same_type, symmetric, transitive, navigation, locator or text";
+    }
+
     public Map<String, List<String>> enums() {
         return enums;
     }

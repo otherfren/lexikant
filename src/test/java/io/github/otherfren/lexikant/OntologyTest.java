@@ -9,6 +9,11 @@ import org.junit.jupiter.api.Test;
 
 class OntologyTest {
 
+    static final String UNFLAGGED = "version: 1\ntypes: {concept: {}, person: {}}\n"
+            + "predicates: {held_by: {from: [concept], to: [person]}, related: {symmetric: false}}\n";
+    static final String UNFLAGGED_WARNING =
+            "no predicate sets same_type, symmetric, transitive, navigation, locator or text";
+
     static Ontology fixture() {
         return Ontology.load(Path.of("src/test/resources/ontology.yaml"));
     }
@@ -62,5 +67,15 @@ class OntologyTest {
                 .isInstanceOf(Ontology.Invalid.class);
         assertThatThrownBy(() -> Ontology.load(Path.of("does/not/exist.yaml")))
                 .isInstanceOf(Ontology.Invalid.class);
+    }
+
+    @Test
+    void predicatesWithoutAnyFlagWarn() {
+        assertThat(Ontology.parse(UNFLAGGED).warning()).isEqualTo(UNFLAGGED_WARNING);
+        assertThat(Ontology.parse(UNFLAGGED).predicates()).hasSize(2);
+        assertThat(fixture().warning()).isNull();
+        assertThat(Ontology.parse(UNFLAGGED.replace("symmetric: false", "text: true")).warning()).isNull();
+        assertThat(Ontology.parse("version: 1\ntypes: {a: {}}\n").warning()).isNull();
+        assertThat(Ontology.parse("version: 1\ntypes: {a: {}}\npredicates: {}\n").warning()).isNull();
     }
 }

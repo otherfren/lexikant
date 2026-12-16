@@ -40,9 +40,11 @@ public final class Engine implements AutoCloseable {
     public record Stores(H2Store store, SearchIndex index) {}
 
     // state: building, ready, or failed when no build has succeeded yet; watchError: what file watching misses;
-    // ontologyError: why the ontology file was last refused, null once a valid one is loaded
+    // ontologyError: why the ontology file was last refused, null once a valid one is loaded;
+    // ontologyWarning: Ontology.warning() of the latest valid ontology
     public record Status(String state, int pages, int edges, int findings, String lang, String pagesLang,
-                         Instant builtAt, long buildMs, String error, String watchError, String ontologyError) {}
+                         Instant builtAt, long buildMs, String error, String watchError, String ontologyError,
+                         String ontologyWarning) {}
 
     private static final Logger LOG = LoggerFactory.getLogger(Engine.class);
     private static final String LOCK_FILE = "lock";
@@ -62,7 +64,7 @@ public final class Engine implements AutoCloseable {
     private boolean closed;
     private volatile boolean closing;
     private volatile boolean building = true;
-    private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null, null, null);
+    private volatile Status last = new Status("building", 0, 0, 0, null, null, null, 0, null, null, null, null);
     private volatile String watchError = "not started";
     // served: the ontology of the swapped-in state; next: the latest valid file, used by the next rebuild
     private volatile Ontology served;
@@ -166,7 +168,7 @@ public final class Engine implements AutoCloseable {
         Status s = last;
         String state = building ? "building" : serving ? "ready" : "failed";
         return new Status(state, s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(), s.buildMs(),
-                s.error(), watchError, ontologyError);
+                s.error(), watchError, ontologyError, next.warning());
     }
 
     // An invalid or missing file keeps the previous ontology; true when the next rebuild uses the new one.
@@ -180,7 +182,16 @@ public final class Engine implements AutoCloseable {
         }
         ontologyError = null;
         LOG.info("event=ontology_loaded file={}", file);
+        String warning = ontologyWarning(file, next);
+        if (warning != null) {
+            LOG.warn(warning);
+        }
         return true;
+    }
+
+    static String ontologyWarning(Path file, Ontology ontology) {
+        return ontology.warning() == null ? null : new AccessLog.Line().add("event", "ontology_warning")
+                .add("file", file.toString()).add("warning", ontology.warning()).toString();
     }
 
     public void watchProblem(String problem) {
@@ -227,7 +238,7 @@ public final class Engine implements AutoCloseable {
                 }
                 long ms = (System.nanoTime() - start) / 1_000_000;
                 last = new Status("ready", graph.nodes().size(), graph.edges().size(), graph.findings().size(), lang,
-                        pagesLang, Instant.now(), ms, null, null, null);
+                        pagesLang, Instant.now(), ms, null, null, null, null);
                 LOG.info("event=build pages={} edges={} findings={} lang={} ms={}", graph.nodes().size(),
                         graph.edges().size(), graph.findings().size(), lang, ms);
                 return true;
@@ -238,7 +249,7 @@ public final class Engine implements AutoCloseable {
                 }
                 Status s = last;
                 last = new Status(s.state(), s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(),
-                        s.buildMs(), oneLine(e), null, null);
+                        s.buildMs(), oneLine(e), null, null, null);
                 LOG.error("event=build_failed error=\"{}\"", oneLine(e));
                 return false;
             } finally {

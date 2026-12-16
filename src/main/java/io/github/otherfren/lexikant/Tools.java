@@ -131,8 +131,9 @@ public final class Tools {
                         missing_required, ambiguous_link, ...) with `total` and items. `kind` narrows to one kind \
                         (dangling_link, orphan, ...), `limit` caps each list (1-500, default 100). With `kind`, page \
                         on with `cursor` (the reply's next_cursor, null at the end). `status`: index \
-                        state, counts, language, last build and its error, what file watching misses, and why a changed \
-                        ontology file was refused (`ontology_error`).""",
+                        state, counts, language, last build and its error, what file watching misses, why a changed \
+                        ontology file was refused (`ontology_error`), and `ontology_warning` when the loaded ontology's \
+                        predicates set no flag at all.""",
                         schema(Map.of(
                                 "limit", prop("integer", "how many of each list, 1-500 (default 100)"),
                                 "kind", prop("string", "only this finding kind"),
@@ -378,7 +379,8 @@ public final class Tools {
         return row("state", st.state(), "pages", st.pages(), "edges", st.edges(), "findings", st.findings(),
                 "lang", st.lang(), "pages_lang", st.pagesLang(),
                 "built_at", st.builtAt() == null ? null : st.builtAt().toString(), "build_ms", st.buildMs(),
-                "error", st.error(), "watch_error", st.watchError(), "ontology_error", st.ontologyError());
+                "error", st.error(), "watch_error", st.watchError(), "ontology_error", st.ontologyError(),
+                "ontology_warning", st.ontologyWarning());
     }
 
     private static Map<String, Object> building(Supplier<Map<String, Object>> query, Supplier<Map<String, Object>> empty) {

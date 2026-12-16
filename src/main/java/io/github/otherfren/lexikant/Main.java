@@ -70,7 +70,7 @@ public final class Main {
         }
         LUCENE_VECTOR_LOG.setLevel(Level.SEVERE);
         Logger log = LoggerFactory.getLogger(Main.class);
-        keyNotices(c.key()).forEach(log::warn);
+        notices(c).forEach(log::warn);
 
         AccessLog access;
         try {
@@ -219,6 +219,15 @@ public final class Main {
                 .add("data", c.dataDir().toString()).add("log", c.logDir().toString())
                 .add("key_file", c.key().file().toString())
                 .add("key_state", c.key().state().name().toLowerCase(Locale.ROOT)).toString();
+    }
+
+    static List<String> notices(Config c) {
+        List<String> notices = keyNotices(c.key());
+        String warning = Engine.ontologyWarning(c.ontologyFile(), c.ontology());
+        if (warning != null) {
+            notices.add(warning);
+        }
+        return notices;
     }
 
     static List<String> keyNotices(ApiKey key) {

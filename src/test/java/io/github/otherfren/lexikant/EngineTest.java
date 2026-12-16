@@ -241,6 +241,49 @@ class EngineTest {
         assertThat(boundTo("Property")).isEqualTo("begriffe/eigentum.md");
     }
 
+    private static List<String> loggedLines(Runnable action) {
+        java.io.PrintStream err = System.err;
+        java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+        System.setErr(new java.io.PrintStream(captured, true, java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            action.run();
+        } finally {
+            System.setErr(err);
+        }
+        return captured.toString(java.nio.charset.StandardCharsets.UTF_8).lines().toList();
+    }
+
+    @Test
+    void anOntologyWithoutPredicateFlagsWarnsOnEachLoadUntilACorrectedOneIsLoaded() throws IOException {
+        assertThat(engine.status().ontologyWarning()).isNull();
+        Path file = Files.writeString(tmp.resolve("ontology.yaml"), OntologyTest.UNFLAGGED);
+
+        List<String> lines = loggedLines(() -> assertThat(engine.loadOntology(file)).isTrue());
+        assertThat(lines.stream().filter(l -> l.contains("event=ontology_warning")))
+                .singleElement().satisfies(l -> assertThat(l).contains(" WARN ")
+                        .endsWith("event=ontology_warning file=" + file
+                                + " warning=\"" + OntologyTest.UNFLAGGED_WARNING + "\""));
+        assertThat(engine.status().ontologyWarning()).isEqualTo(OntologyTest.UNFLAGGED_WARNING);
+        assertThat(engine.status().ontologyError()).isNull();
+
+        Files.writeString(file, "version: 2\ntypes: {a: {}}\n");
+        assertThat(loggedLines(() -> engine.loadOntology(file))).noneMatch(l -> l.contains("event=ontology_warning"));
+        assertThat(engine.status().ontologyWarning()).isEqualTo(OntologyTest.UNFLAGGED_WARNING);
+        assertThat(engine.status().ontologyError()).contains("version");
+
+        Files.copy(Path.of("src/test/resources/ontology.yaml"), file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        assertThat(loggedLines(() -> engine.loadOntology(file))).noneMatch(l -> l.contains("event=ontology_warning"));
+        assertThat(engine.status().ontologyWarning()).isNull();
+        assertThat(engine.status().ontologyError()).isNull();
+    }
+
+    @Test
+    void anEngineOpenedWithAnUnflaggedOntologyShowsTheWarning() {
+        engine.close();
+        engine = Engine.open(wiki, Ontology.parse(OntologyTest.UNFLAGGED), data, null);
+        assertThat(engine.status().ontologyWarning()).isEqualTo(OntologyTest.UNFLAGGED_WARNING);
+    }
+
     @Test
     void aSecondEngineOnTheSameDataDirectoryIsRefused() {
         assertThatThrownBy(() -> Engine.open(wiki, OntologyTest.fixture(), data, null))

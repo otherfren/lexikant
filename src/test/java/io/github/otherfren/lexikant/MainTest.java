@@ -228,4 +228,16 @@ class MainTest {
         assertThat(Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY, "--key-file", k.toString()}).key().state())
                 .isEqualTo(ApiKey.State.LOADED);
     }
+
+    @Test
+    void anOntologyWithoutPredicateFlagsIsReportedOnceAtStart() throws IOException {
+        Path file = Files.writeString(tmp.resolve("o.yaml"), OntologyTest.UNFLAGGED);
+        Main.Config c = Main.parse(new String[] {wiki.toString(), "--ontology", file.toString()});
+        List<String> notices = Main.notices(c);
+        assertThat(notices).hasSize(1);
+        assertThat(AccessLogTest.parse(notices.get(0))).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "event", "ontology_warning", "file", file.toAbsolutePath().toString(),
+                "warning", OntologyTest.UNFLAGGED_WARNING));
+        assertThat(Main.notices(Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY}))).isEmpty();
+    }
 }

@@ -277,7 +277,8 @@ class ToolsTest {
         Map<String, Object> st = (Map<String, Object>) r.get("status");
         assertThat(st).containsEntry("state", "ready").containsEntry("pages", 11).containsEntry("lang", "de")
                 .containsKeys("edges", "findings", "pages_lang", "built_at", "build_ms", "error")
-                .containsEntry("watch_error", "not started").containsEntry("ontology_error", null);
+                .containsEntry("watch_error", "not started").containsEntry("ontology_error", null)
+                .containsEntry("ontology_warning", null);
         engine.watchProblem("not watching 1 directories, first x: AccessDeniedException");
         @SuppressWarnings("unchecked")
         Map<String, Object> watched = (Map<String, Object>) tools.call("wiki_health", Map.of()).get("status");
@@ -285,7 +286,13 @@ class ToolsTest {
         engine.loadOntology(Files.writeString(tmp.resolve("bad.yaml"), "version: 2\ntypes: {a: {}}\n"));
         @SuppressWarnings("unchecked")
         Map<String, Object> bad = (Map<String, Object>) tools.call("wiki_health", Map.of()).get("status");
-        assertThat(bad).containsEntry("ontology_error", "ontology version must be 1, got 2");
+        assertThat(bad).containsEntry("ontology_error", "ontology version must be 1, got 2")
+                .containsEntry("ontology_warning", null);
+        engine.loadOntology(Files.writeString(tmp.resolve("unflagged.yaml"), OntologyTest.UNFLAGGED));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> unflagged = (Map<String, Object>) tools.call("wiki_health", Map.of()).get("status");
+        assertThat(unflagged).containsEntry("ontology_warning", OntologyTest.UNFLAGGED_WARNING)
+                .containsEntry("ontology_error", null);
 
         Map<String, Object> onlyOrphans = tools.call("wiki_health", Map.of("kind", "orphan"));
         assertThat(onlyOrphans).containsEntry("orphans_total", 2).containsEntry("dangling_total", 0);
