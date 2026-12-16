@@ -18,6 +18,7 @@ properties: [tags]
 enums:
   status: [stub, draft, reviewed]
 predicates:
+  # transitive: descriptive only; wiki_neighbors closes any predicate with transitive: true
   is_a:           { same_type: true, transitive: true }
   topic:          { to: [topic] }
   contrasts_with: { symmetric: true }

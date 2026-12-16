@@ -168,7 +168,7 @@ Arguments and reply keys follow moltrepublic where the tool exists there.
 | `wiki_get` | One page in full, by `path`. |
 | `wiki_list` | Pages under a folder prefix, paged. |
 | `wiki_links` | One page's edges, `direction`, `predicate`, with locator and header flag. |
-| `wiki_neighbors` | Pages within `depth` hops, or the transitive closure of one predicate. |
+| `wiki_neighbors` | Pages within `depth` hops, or the transitive closure of one predicate, whether or not the ontology marks it `transitive`: that flag is read but descriptive only. |
 | `wiki_resolve` | What a name binds to, and the candidates; with `predicate`, as a typed link under it, marked when narrowed. |
 | `wiki_props` | Keys and predicates in use, with counts, next to what the ontology declares. |
 | `wiki_health` | Findings per kind with totals, plus index state. One `kind` pages on with `cursor`, at most 500 per call. |
