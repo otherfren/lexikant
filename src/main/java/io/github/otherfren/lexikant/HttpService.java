@@ -45,8 +45,10 @@ public final class HttpService implements AutoCloseable {
     private final Server server;
     private final McpStatelessSyncServer mcp;
     private final URI uri;
+    private final Statistics statistics;
 
-    private HttpService(Server server, McpStatelessSyncServer mcp, URI uri) {
+    private HttpService(Server server, McpStatelessSyncServer mcp, URI uri, Statistics statistics) {
+        this.statistics = statistics;
         this.server = server;
         this.mcp = mcp;
         this.uri = uri;
@@ -84,17 +86,21 @@ public final class HttpService implements AutoCloseable {
         server.addConnector(connector);
         ServletContextHandler context = new ServletContextHandler();
         context.addServlet(transport, ENDPOINT);
-        context.addFilter(new FilterHolder(new AccessFilter(log, json, key)), "/*", EnumSet.of(DispatcherType.REQUEST));
+        context.addServlet(new RestServlet(tools, validator(bind)), RestServlet.BASE + "/*");
+        Statistics statistics = new Statistics(log.dir(), java.time.Clock.systemDefaultZone(), AccessLog.LIMIT);
+        statistics.start();
+        context.addFilter(new FilterHolder(new AccessFilter(log, json, key, statistics)), "/*", EnumSet.of(DispatcherType.REQUEST));
         server.setHandler(context);
         try {
             server.start();
         } catch (Exception e) {
             stopQuietly(server);
             mcp.close();
+            statistics.close();
             throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
         }
         String host = bind.contains(":") ? "[" + bind + "]" : bind;
-        return new HttpService(server, mcp, URI.create("http://" + host + ":" + connector.getLocalPort() + ENDPOINT));
+        return new HttpService(server, mcp, URI.create("http://" + host + ":" + connector.getLocalPort() + ENDPOINT), statistics);
     }
 
     // No Origin is allowed: MCP clients send none, a browser page always does. On loopback the Host
@@ -163,6 +169,7 @@ public final class HttpService implements AutoCloseable {
 
     private static CallToolResult call(McpJsonMapper json, Tools.Def d, Map<String, Object> args,
                                        AccessFilter.Entry entry) {
+        if (entry != null) entry.operation = d.name();
         try {
             Map<String, Object> reply = d.handler().apply(args == null ? Map.of() : args);
             if (entry != null) {
@@ -171,14 +178,18 @@ public final class HttpService implements AutoCloseable {
             String text = json.writeValueAsString(reply);
             return CallToolResult.builder().addTextContent(text).isError(false).build();
         } catch (Tools.Failure f) {
+            if (entry != null) entry.failed = true;
             return CallToolResult.builder().addTextContent(f.getMessage()).isError(true).build();
         } catch (IOException | RuntimeException e) {
+            if (entry != null) entry.failed = true;
             LOG.error("event=tool_failed tool={} error=\"{}\"", d.name(), Engine.oneLine(e));
             return CallToolResult.builder().addTextContent("internal error").isError(true).build();
         }
     }
 
-    private static void resultSize(String tool, Map<String, Object> reply, AccessFilter.Entry entry) {
+    static void resultSize(String tool, Map<String, Object> reply, AccessFilter.Entry entry) {
+        if (tool.equals("wiki_get")) entry.page = (String) reply.get("path");
+        entry.search = tool.equals("wiki_search") && !Boolean.TRUE.equals(reply.get("index_building"));
         switch (tool) {
             case "wiki_get" -> entry.result(((String) reply.get("content")).getBytes(StandardCharsets.UTF_8).length, "bytes");
             case "wiki_search" -> entry.result(size(reply, "hits"), "hits");
@@ -201,7 +212,7 @@ public final class HttpService implements AutoCloseable {
         return ((List<?>) reply.get(key)).size();
     }
 
-    private static String version() {
+    static String version() {
         String v = HttpService.class.getPackage().getImplementationVersion();
         return v == null ? "dev" : v;
     }
@@ -218,6 +229,7 @@ public final class HttpService implements AutoCloseable {
     public void close() {
         stopQuietly(server);
         mcp.close();
+        statistics.close();
     }
 
     private static void stopQuietly(Server server) {

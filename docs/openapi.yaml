@@ -1,0 +1,206 @@
+openapi: 3.1.0
+info:
+  title: Lexikant read-only wiki
+  version: 1.0.0
+servers:
+  - url: /api/v1
+    description: Replace with the selected wiki's REST base URL (without trailing slash).
+security:
+  - bearer: []
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+  parameters:
+    path: {name: path, in: query, required: true, schema: {type: string}, description: Wiki-relative path including .md}
+    predicate: {name: predicate, in: query, schema: {type: string}}
+    direction: {name: direction, in: query, schema: {type: string, enum: [in, out, both]}}
+    limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+    cursor: {name: cursor, in: query, schema: {type: integer, minimum: 0}}
+  responses:
+    Error:
+      description: Invalid input (400), unauthorized (401), refused origin or host (403), missing page (404), wrong method (405), oversized body (413), internal error (500) or index unavailable (503).
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message]
+            properties:
+              code: {type: integer}
+              message: {type: string}
+paths:
+  /search:
+    post:
+      operationId: wiki_search
+      summary: Search sections with Lucene syntax or filters alone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                query: {type: string, maxLength: 2000}
+                type: {type: string}
+                folder: {type: string}
+                tags: {type: array, items: {type: string}}
+                props: {type: object, additionalProperties: {type: [string, integer]}}
+                relation:
+                  type: object
+                  required: [target]
+                  properties:
+                    target: {type: string}
+                    predicate: {type: string}
+                limit: {type: integer, minimum: 1, maximum: 50, default: 10}
+                cursor: {type: integer, minimum: 0, maximum: 10000}
+            example: {query: Norm, limit: 3}
+      responses:
+        '200':
+          description: Ranked hits with path, title, type, heading, snippet and score.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hits: {type: array, items: {type: object, properties: {path: {type: string}, snippet: {type: string}}}}
+                  next_cursor: {type: [integer, 'null']}
+        default: {$ref: '#/components/responses/Error'}
+  /page:
+    get:
+      operationId: wiki_get
+      summary: Read full Markdown and front matter
+      parameters:
+        - {$ref: '#/components/parameters/path'}
+      responses:
+        '200':
+          description: Read full Markdown and front matter
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  path: {type: string}
+                  content: {type: string}
+                  props: {type: object}
+                  links_in: {type: integer}
+                  links_out: {type: integer}
+        default: {$ref: '#/components/responses/Error'}
+  /pages:
+    get:
+      operationId: wiki_list
+      summary: List pages under a prefix and resume after the last path
+      parameters:
+        - {name: prefix, in: query, schema: {type: string}}
+        - {name: cursor, in: query, schema: {type: string}}
+        - {$ref: '#/components/parameters/limit'}
+      responses:
+        '200':
+          description: List pages under a prefix and resume after the last path
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  docs: {type: array, items: {type: object}}
+                  next_cursor: {type: [string, 'null']}
+                  total: {type: integer}
+        default: {$ref: '#/components/responses/Error'}
+  /links:
+    get:
+      operationId: wiki_links
+      summary: Read typed links and locators
+      parameters:
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/direction'}
+        - {$ref: '#/components/parameters/predicate'}
+        - {$ref: '#/components/parameters/limit'}
+        - {$ref: '#/components/parameters/cursor'}
+      responses:
+        '200':
+          description: Read typed links and locators
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  edges: {type: array, items: {type: object}}
+                  next_cursor: {type: [integer, 'null']}
+                  total: {type: integer}
+        default: {$ref: '#/components/responses/Error'}
+  /neighbors:
+    get:
+      operationId: wiki_neighbors
+      summary: Walk one or two hops or close one predicate transitively
+      parameters:
+        - {$ref: '#/components/parameters/path'}
+        - {$ref: '#/components/parameters/direction'}
+        - {$ref: '#/components/parameters/predicate'}
+        - {name: depth, in: query, schema: {type: integer, enum: [1, 2]}}
+        - {name: transitive, in: query, schema: {type: boolean}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 500}}
+      responses:
+        '200':
+          description: Walk one or two hops or close one predicate transitively
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  docs: {type: array, items: {type: object}}
+                  capped: {type: boolean}
+        default: {$ref: '#/components/responses/Error'}
+  /resolve:
+    get:
+      operationId: wiki_resolve
+      summary: Resolve a title, alias or stem and inspect ambiguous matches
+      parameters:
+        - {name: name, in: query, required: true, schema: {type: string}}
+        - {$ref: '#/components/parameters/predicate'}
+      responses:
+        '200':
+          description: Resolve a title, alias or stem and inspect ambiguous matches
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exact: {type: [string, 'null']}
+                  candidates: {type: array, items: {type: object}}
+        default: {$ref: '#/components/responses/Error'}
+  /props:
+    get:
+      operationId: wiki_props
+      summary: Inspect property values and predicate counts
+      responses:
+        '200':
+          description: Inspect property values and predicate counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys: {type: array, items: {type: object}}
+                  predicates: {type: array, items: {type: object}}
+        default: {$ref: '#/components/responses/Error'}
+  /health:
+    get:
+      operationId: wiki_health
+      summary: Read status and ontology findings. A cursor requires kind
+      parameters:
+        - {name: kind, in: query, schema: {type: string}}
+        - {$ref: '#/components/parameters/cursor'}
+        - {$ref: '#/components/parameters/limit'}
+      responses:
+        '200':
+          description: Read status and ontology findings. A cursor requires kind
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: object}
+                  findings: {type: array, items: {type: object}}
+                  dangling: {type: array, items: {type: object}}
+                  orphans: {type: array, items: {type: string}}
+                  next_cursor: {type: [integer, 'null']}
+        default: {$ref: '#/components/responses/Error'}

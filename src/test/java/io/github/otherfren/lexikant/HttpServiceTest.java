@@ -476,4 +476,116 @@ class HttpServiceTest {
             return new String(s.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
         }
     }
+
+    private HttpResponse<String> rest(String path, String body, Map<String, String> headers) throws Exception {
+        var request = HttpRequest.newBuilder(http.uri().resolve("/api/v1/" + path));
+        if (body != null) request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
+        if (!headers.containsKey("Authorization")) request.header("Authorization", "Bearer " + key);
+        headers.forEach(request::header);
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        }
+    }
+
+    @Test
+    void restMatchesAllEightMcpTools() throws Exception {
+        record Query(String path, Map<String, Object> args) {}
+        String path = "begriffe/norm.md";
+        try (var mcp = client()) {
+            mcp.initialize();
+            for (var q : List.of(
+                    new Query("search", Map.of("query", "Norm", "limit", 3)),
+                    new Query("search", Map.of("tags", List.of("recht"), "props", Map.of("status", "draft"), "limit", 1, "cursor", 1)),
+                    new Query("page?path=begriffe%2Fnorm.md", Map.of("path", path)),
+                    new Query("pages?prefix=begriffe", Map.of("prefix", "begriffe")),
+                    new Query("links?path=begriffe%2Fnorm.md&direction=in", Map.of("path", path, "direction", "in")),
+                    new Query("neighbors?path=begriffe%2Fnorm.md&depth=2", Map.of("path", path, "depth", 2)),
+                    new Query("resolve?name=Pr%C3%BCfung", Map.of("name", "Prüfung")),
+                    new Query("props", Map.of()), new Query("health", Map.of()))) {
+                String tool = RestServlet.ROUTES.get(q.path.split("[?]")[0]);
+                var expected = json(mcp.callTool(CallToolRequest.builder(tool).arguments(q.args).build()));
+                var r = rest(q.path, q.path.equals("search") ? StateFile.JSON.writeValueAsString(q.args) : null, Map.of());
+                assertThat(r.statusCode()).as(q.path + " " + r.body()).isEqualTo(200);
+                assertThat(StateFile.JSON.readValue(r.body(), Map.class)).as(q.path).isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
+    void restErrorsAreJson() throws Exception {
+        assertThat(raw("GET /api/v1/health HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer " + key + "\r\n\r\n"))
+                .startsWith("HTTP/1.1 403 ");
+        var refused = rest("health", null, Map.of("Authorization", "Bearer invalid"));
+        assertThat(refused.statusCode()).isEqualTo(401);
+        assertThat(refused.body()).contains("unauthorized", "401");
+        assertThat(rest("health", null, Map.of("Origin", "https://example.org")).statusCode()).isEqualTo(403);
+        assertThat(rest("page?path=missing.md", null, Map.of()).statusCode()).isEqualTo(404);
+        assertThat(rest("search", null, Map.of()).statusCode()).isEqualTo(405);
+        assertThat(rest("search", "{bad", Map.of()).statusCode()).isEqualTo(400);
+        assertThat(rest("links?path=a&path=b", null, Map.of()).statusCode()).isEqualTo(400);
+        assertThat(rest("search", "x".repeat(HttpService.MAX_REQUEST + 1), Map.of()).statusCode()).isEqualTo(413);
+    }
+
+    @Test
+    void statisticsCombineSuccessfulViewsOnly() throws Exception {
+        for (String p : List.of("begriffe/norm.md", "missing.md")) {
+            post(Map.of(), toolCall("wiki_get", StateFile.JSON.writeValueAsString(Map.of("path", p))));
+            rest("page?path=" + p, null, Map.of());
+        }
+        rest("search", "{\"query\":\"zzunknown\"}", Map.of());
+        rest("health", null, Map.of("Authorization", "Bearer invalid"));
+        http.close();
+        String data = Files.readString(tmp.resolve("log/statistics.state"));
+        assertThat(data).doesNotContain("missing.md", "zzunknown", key, "invalid", "127.0.0.1");
+        var b = StateFile.JSON.readValue(data, Statistics.State.class).active().get("hour");
+        assertThat(b.views).isEqualTo(2);
+        assertThat(b.pages).containsExactly(Map.entry("begriffe/norm.md", 2L));
+        assertThat(b.requests).isEqualTo(6);
+        assertThat(b.errors).isEqualTo(3);
+        assertThat(b.unauthorized).isOne();
+        assertThat(b.bytes).isPositive();
+        assertThat(b.empty).isOne();
+        assertThat(b.routes).containsEntry("page", 2L);
+        assertThat(b.tools).containsEntry("wiki_get", 2L);
+    }
+
+    @Test
+    void bothTransportsReadThePublishedGeneration() throws Exception {
+        var waiting = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        engine.beforeSwap = graph -> {
+            waiting.countDown();
+            try {
+                assertThat(release.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        };
+        Files.writeString(engine.wikiDir().resolve("new.md"), "# New");
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var rebuild = pool.submit(engine::rebuild);
+            assertThat(waiting.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var restRead = pool.submit(() -> rest("page?path=new.md", null, Map.of()));
+            var mcpRead = pool.submit(() -> post(Map.of(), toolCall("wiki_get", "{\"path\":\"new.md\"}")));
+            release.countDown();
+            assertThat(rebuild.get()).isTrue();
+            assertThat(restRead.get().body()).contains("# New");
+            assertThat(mcpRead.get().body()).contains("# New");
+        }
+    }
+
+    @Test
+    void restIsAvailableDuringInitialBuild() throws Exception {
+        try (var fresh = Engine.open(engine.wikiDir(), OntologyTest.fixture(), tmp.resolve("second"), null);
+             var secondLog = AccessLog.open(tmp.resolve("second-log"));
+             var server = HttpService.start("127.0.0.1", 0, new Tools(fresh), secondLog, apiKey);
+             var client = HttpClient.newHttpClient()) {
+            for (String route : List.of("health", "page?path=a.md", "search", "pages")) {
+                var request = authorized(server.uri().resolve("/api/v1/" + route));
+                if (route.equals("search")) request.POST(HttpRequest.BodyPublishers.ofString("{}"));
+                var reply = client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+                assertThat(reply.statusCode()).isEqualTo(route.equals("health") ? 200 : 503);
+            }
+        }
+    }
 }

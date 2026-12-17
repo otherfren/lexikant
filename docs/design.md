@@ -6,7 +6,7 @@ Status: agreed and built 2026-12-12; describes the code as it is.
 
 One fat jar, started once per wiki. It reads a wiki directory (Obsidian-style
 Markdown, typed links, per-wiki ontology), keeps a property graph in H2 and a
-BM25 index in Lucene, serves both read-only over MCP (HTTP), and rebuilds when
+BM25 index in Lucene, serves both read-only over MCP and REST (HTTP), and rebuilds when
 files change. The wiki directory is the source of truth and is never written.
 
 ```
@@ -130,7 +130,7 @@ key is not; exactly one `Authorization` header, one or more spaces after the sch
 key's SHA-256 is kept, and the presented credential's digest is compared with
 `MessageDigest.isEqual`, so the time taken does not depend on the key or its length. A refusal
 is `401` with `WWW-Authenticate: Bearer` and `Connection: close`, logged as `status=401
-error=unauthorized`. The header is never logged; the query string is not either.
+error=unauthorized`. The header and raw query string are omitted. Valid REST arguments appear as individual fields.
 
 The key protects against anyone who reaches the port without it. It does not protect a key or
 traffic on the wire (no TLS), nor against a local user who can read the key file or the
@@ -148,11 +148,12 @@ only reported), `ua`, `http`/`path` unless `POST /mcp`, `rpc`, `client`/`client_
 for `initialize`, `tool` and `arg.*` (at most 20) for `tools/call`, `result`/`unit` (bytes for
 `wiki_get`, else hits, docs, edges, candidates or items), `status`, `ms`, `error`.
 
-A servlet filter in front of the MCP servlet is the only writer, so refused requests (key, Origin,
+A shared servlet filter in front of MCP and REST is the only writer, so refused requests (key, Origin,
 Host, size, malformed JSON, unknown path or method) and tool calls are seen by one mechanism. It
 buffers at most the 1 MiB limit of the body and replays it to the transport, and takes errors
-from the response (`sendError` reason, JSON-RPC error, tool `isError` text). The tool handler only
-adds the result size, through the transport context (`contextExtractor`).
+from the response (`sendError` reason, JSON-RPC error, tool `isError` text). The handler adds the result size and successful page path through the request context.
+Jetty's completion listener counts each request once after the response, including
+transport failures. See the [README](../README.md) for rotation, aggregation and ontology baselines.
 
 `java.util.logging.FileHandler` rotates five files of 10 MB, appending across restarts; it
 rotates after the record that reaches the limit, so a file exceeds it by at most one line. Each

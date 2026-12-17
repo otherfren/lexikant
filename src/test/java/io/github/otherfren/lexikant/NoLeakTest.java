@@ -50,6 +50,12 @@ class NoLeakTest {
             sent.addAll(List.of(key, wrong, ApiKeyTest.swapCase(key)));
             try (HttpClient c = HttpClient.newHttpClient()) {
                 assertThat(post(c, uri, "Bearer " + key).statusCode()).isEqualTo(200);
+                for (String credential : List.of(key, wrong)) {
+                    var request = HttpRequest.newBuilder(uri.resolve("/api/v1/health"))
+                            .header("Authorization", "Bearer " + credential).build();
+                    assertThat(c.send(request, HttpResponse.BodyHandlers.ofString()).statusCode())
+                            .isEqualTo(credential.equals(key) ? 200 : 401);
+                }
                 assertThat(post(c, uri, "Bearer " + wrong).statusCode()).isEqualTo(401);
                 assertThat(post(c, uri, "Bearer " + ApiKeyTest.swapCase(key)).statusCode()).isEqualTo(401);
                 assertThat(post(c, uri, "Bearer " + key + "x").statusCode()).isEqualTo(401);
@@ -70,6 +76,11 @@ class NoLeakTest {
             }
         }
         assertThat(Files.size(logDir.resolve(AccessLog.NEWEST))).isPositive();
+        assertThat(Files.readString(logDir.resolve("application.0.log")))
+                .contains("event=started", "event=build", "event=stopped");
+        assertThat(logDir.resolve("ontology-baseline.json")).exists();
+        assertThat(logDir.resolve("statistics.state")).exists();
+        assertThat(logDir.resolve("statistics.0.log")).exists();
         for (Path f : files) {
             String content = Files.readString(f, StandardCharsets.ISO_8859_1);
             for (String s : sent) {

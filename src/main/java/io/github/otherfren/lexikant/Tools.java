@@ -371,7 +371,10 @@ public final class Tools {
         if (kind != null) {
             out.putIfAbsent("next_cursor", null);
         }
-        out.put("status", status(engine.status()));
+        var status = status(engine.status());
+        status.put("ontology_warnings", engine.warnings());
+        status.put("ontology_hints", engine.hints());
+        out.put("status", status);
         return out;
     }
 

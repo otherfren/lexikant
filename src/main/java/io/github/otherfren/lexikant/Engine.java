@@ -148,6 +148,20 @@ public final class Engine implements AutoCloseable {
         }
     }
 
+    private OntologyMonitor monitor;
+
+    void monitorOntology(Path logDir, boolean accept) {
+        monitor = new OntologyMonitor(wikiDir, logDir, accept);
+    }
+
+    List<OntologyMonitor.Warning> warnings() {
+        return monitor == null ? List.of() : monitor.warnings();
+    }
+
+    List<OntologyMonitor.Warning> hints() {
+        return monitor == null ? List.of() : monitor.hints();
+    }
+
     public Path wikiDir() {
         return wikiDir;
     }
@@ -236,6 +250,7 @@ public final class Engine implements AutoCloseable {
                     }
                     throw e;
                 }
+                if (monitor != null) monitor.published(ontology, graph);
                 long ms = (System.nanoTime() - start) / 1_000_000;
                 last = new Status("ready", graph.nodes().size(), graph.edges().size(), graph.findings().size(), lang,
                         pagesLang, Instant.now(), ms, null, null, null, null);
@@ -250,7 +265,7 @@ public final class Engine implements AutoCloseable {
                 Status s = last;
                 last = new Status(s.state(), s.pages(), s.edges(), s.findings(), s.lang(), s.pagesLang(), s.builtAt(),
                         s.buildMs(), oneLine(e), null, null, null);
-                LOG.error("event=build_failed error=\"{}\"", oneLine(e));
+                LOG.error("event=build_failed", e);
                 return false;
             } finally {
                 building = false;

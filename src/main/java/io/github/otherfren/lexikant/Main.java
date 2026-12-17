@@ -27,7 +27,8 @@ public final class Main {
         }
     }
 
-    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, Path logDir, String bind, int port, String lang, ApiKey key) {}
+    public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, Path logDir,
+                         String bind, int port, String lang, ApiKey key, boolean acceptBaseline) {}
 
     static final String USAGE = """
             usage: java -jar lexikant.jar <wiki-dir> --ontology FILE [options]
@@ -36,9 +37,10 @@ public final class Main {
               --bind ADDR      listen address (default 127.0.0.1)
               --data DIR       disposable index directory (default <wiki-dir>.lexikant)
               --lang de|en     search language (default: the pages' most frequent lang)
-              --log DIR        access log, 5 x 10 MB (default <wiki-dir>.lexikant.log)
+              --log DIR        logs, each 5 x 10 MB (default <wiki-dir>.lexikant.log)
               --key-file FILE  API key, generated if missing or weak (default <wiki-dir>.lexikant.key)
-            Serves MCP over HTTP at /mcp; every request needs Authorization: Bearer <key>.""";
+              --accept-baseline  accept the next successful build as ontology baseline
+            Serves MCP at /mcp and REST at /api/v1/; every request needs Authorization: Bearer <key>.""";
 
     private static final Set<String> OPTIONS = Set.of("--ontology", "--port", "--bind", "--data", "--lang", "--log", "--key-file");
     private static final Duration DEBOUNCE = Duration.ofMillis(500);
@@ -70,29 +72,42 @@ public final class Main {
         }
         LUCENE_VECTOR_LOG.setLevel(Level.SEVERE);
         Logger log = LoggerFactory.getLogger(Main.class);
-        notices(c).forEach(log::warn);
+        ApplicationLog application;
 
         AccessLog access;
         try {
             access = AccessLog.open(c.logDir());
+            try {
+                application = new ApplicationLog(new RollingLog(c.logDir(), "application", AccessLog.LIMIT));
+            } catch (IOException | RuntimeException e) {
+                access.close();
+                throw e;
+            }
         } catch (IOException | RuntimeException e) {
             err.println("lexikant: --log not writable: " + c.logDir());
             return 2;
         }
+        log.info("event=starting version={} wiki={} ontology={}", HttpService.version(), c.wikiDir(), c.ontologyFile());
+        notices(c).forEach(log::warn);
         Engine engine;
         try {
             engine = Engine.open(c.wikiDir(), c.ontology(), c.dataDir(), c.lang());
         } catch (RuntimeException e) {
+            log.error("event=start_failed", e);
             access.close();
+            application.close();
             err.println("lexikant: " + e.getMessage());
             return 1;
         }
         HttpService http;
         try {
+            engine.monitorOntology(c.logDir(), c.acceptBaseline());
             http = HttpService.start(c.bind(), c.port(), new Tools(engine), access, c.key());
         } catch (IOException e) {
             engine.close();
+            log.error("event=start_failed", e);
             access.close();
+            application.close();
             err.println("lexikant: cannot listen on " + c.bind() + ":" + c.port() + " (" + rootMessage(e)
                     + "), pass another --port or --bind");
             return 1;
@@ -100,7 +115,7 @@ public final class Main {
         log.info(startedLine(http.uri(), c));
         String exposure = exposure(c.bind());
         if (exposure != null) {
-            err.println("lexikant: " + exposure);
+            log.warn(exposure);
         }
         WikiWatcher[] watcher = new WikiWatcher[1];
         Thread hook = new Thread(() -> {
@@ -111,6 +126,7 @@ public final class Main {
             engine.close();
             access.close();
             log.info("event=stopped");
+            application.close();
         }, "shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
 
@@ -150,6 +166,10 @@ public final class Main {
             }
             int eq = a.indexOf('=');
             String name = eq < 0 ? a : a.substring(0, eq);
+            if (a.equals("--accept-baseline")) {
+                opts.put(a, "true");
+                continue;
+            }
             if (!OPTIONS.contains(name)) {
                 throw new Refusal("unknown option " + name + ", see --help");
             }
@@ -211,7 +231,8 @@ public final class Main {
         Path keyFile = opts.containsKey("--key-file") ? Path.of(opts.get("--key-file")).toAbsolutePath().normalize()
                 : Path.of(wiki + ".lexikant.key");
         ApiKey key = ApiKey.load(keyFile);
-        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir, bind, port, lang, key);
+        return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir,
+                bind, port, lang, key, opts.containsKey("--accept-baseline"));
     }
 
     static String startedLine(URI uri, Config c) {

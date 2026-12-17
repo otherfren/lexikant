@@ -35,6 +35,17 @@ public final class Ontology {
 
     private static final Set<String> LINK_KEYS = Set.of("path", "title", "alias", "stem");
 
+    private final List<String> unknown;
+
+    List<String> unknownFields() {
+        return unknown;
+    }
+
+    private static void checkFields(List<String> unknown, Map<String, Object> fields, String prefix, String... allowed) {
+        Set<String> names = Set.of(allowed);
+        fields.keySet().stream().filter(k -> !names.contains(k)).forEach(k -> unknown.add(prefix + k));
+    }
+
     private final Map<String, Type> types;
     private final Map<String, Predicate> predicates;
     private final Map<String, List<String>> enums;
@@ -44,7 +55,8 @@ public final class Ontology {
     private final List<String> linkKeys;
 
     private Ontology(Map<String, Type> types, Map<String, Predicate> predicates, Map<String, List<String>> enums,
-                     List<Required> required, Set<String> properties, String plainLink, List<String> linkKeys) {
+                     List<Required> required, Set<String> properties, String plainLink, List<String> linkKeys, List<String> unknown) {
+        this.unknown = List.copyOf(unknown);
         this.types = types;
         this.predicates = predicates;
         this.enums = enums;
@@ -67,7 +79,9 @@ public final class Ontology {
     public static Ontology parse(String text) {
         Object root;
         try {
-            root = new Yaml(new SafeConstructor(new LoaderOptions())).load(text);
+            LoaderOptions options = new LoaderOptions();
+            options.setAllowDuplicateKeys(false);
+            root = new Yaml(new SafeConstructor(options)).load(text);
         } catch (YAMLException e) {
             throw new Invalid("ontology is not valid YAML: " + e.getMessage().lines().findFirst().orElse(""));
         }
@@ -79,9 +93,15 @@ public final class Ontology {
             throw new Invalid("ontology declares no types");
         }
 
+        List<String> unknown = new ArrayList<>();
+        checkFields(unknown, m, "", "version", "required", "types", "predicates", "enums", "properties", "plain_link", "link_keys");
         Map<String, Type> types = new LinkedHashMap<>();
         map(m.get("types"), "types").forEach((name, v) -> {
             Map<String, Object> d = v == null ? Map.of() : map(v, "type " + name);
+            checkFields(unknown, d, "types." + name + ".", "folder", "properties");
+            if (d.containsKey("folder") && !(d.get("folder") instanceof String)) {
+                throw new Invalid("type " + name + " folder must be a string");
+            }
             types.put(name, new Type(name, d.get("folder") == null ? "" : String.valueOf(d.get("folder")),
                     strings(d.get("properties"), "type " + name + " properties")));
         });
@@ -90,6 +110,8 @@ public final class Ontology {
         if (m.get("predicates") != null) {
             map(m.get("predicates"), "predicates").forEach((name, v) -> {
                 Map<String, Object> d = v == null ? Map.of() : map(v, "predicate " + name);
+                checkFields(unknown, d, "predicates." + name + ".", "from", "to", "same_type", "symmetric",
+                        "transitive", "navigation", "locator", "text");
                 Set<String> from = strings(d.get("from"), "predicate " + name + " from");
                 Set<String> to = strings(d.get("to"), "predicate " + name + " to");
                 for (String t2 : union(from, to)) {
@@ -115,12 +137,15 @@ public final class Ontology {
             for (Object e : list) {
                 if (e instanceof Map<?, ?>) {
                     Map<String, Object> d = map(e, "required entry");
-                    if (d.get("key") == null) {
+                    checkFields(unknown, d, "required.", "key", "except");
+                    if (!(d.get("key") instanceof String)) {
                         throw new Invalid("required entry without key: " + e);
                     }
                     required.add(new Required(String.valueOf(d.get("key")), strings(d.get("except"), "required except")));
-                } else if (e != null) {
-                    required.add(new Required(String.valueOf(e), Set.of()));
+                } else if (e instanceof String key) {
+                    required.add(new Required(key, Set.of()));
+                } else {
+                    throw new Invalid("required entries must be names or mappings");
                 }
             }
         }
@@ -133,11 +158,14 @@ public final class Ontology {
                 throw new Invalid("link_keys allows path, title, alias, stem; got " + k);
             }
         }
+        if (m.containsKey("plain_link") && !(m.get("plain_link") instanceof String)) {
+            throw new Invalid("plain_link must be a string");
+        }
         String plainLink = m.get("plain_link") == null ? "links_to" : String.valueOf(m.get("plain_link"));
 
         return new Ontology(Collections.unmodifiableMap(types), Collections.unmodifiableMap(predicates),
                 Collections.unmodifiableMap(enums), List.copyOf(required),
-                strings(m.get("properties"), "properties"), plainLink, linkKeys);
+                strings(m.get("properties"), "properties"), plainLink, linkKeys, unknown);
     }
 
     public Map<String, Type> types() {
@@ -209,6 +237,9 @@ public final class Ontology {
     }
 
     private static boolean flag(Map<String, Object> d, String key) {
+        if (d.containsKey(key) && !(d.get(key) instanceof Boolean)) {
+            throw new Invalid(key + " must be a boolean");
+        }
         return Boolean.TRUE.equals(d.get(key));
     }
 

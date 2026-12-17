@@ -31,10 +31,13 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
+import org.eclipse.jetty.ee11.servlet.ServletContextRequest;
+import org.eclipse.jetty.server.Request;
+import org.eclipse.jetty.server.Response;
 import org.eclipse.jetty.http.HttpStatus;
 
 // Sole writer of the access log: sees every request, refused ones included, and writes one line when it ends.
-// The tool handler only adds the result size, via the transport context.
+// Only the Jetty completion callback accounts for statistics, including failed writes.
 // Checks the API key first, before the body is read and before Origin, Host, path or method are judged.
 final class AccessFilter implements Filter {
 
@@ -44,6 +47,9 @@ final class AccessFilter implements Filter {
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
 
     static final class Entry {
+        volatile String operation, page;
+        volatile boolean search, failed;
+        Map<String, Object> arguments;
         private volatile long result = -1;
         private volatile String unit;
 
@@ -54,10 +60,12 @@ final class AccessFilter implements Filter {
     }
 
     private final AccessLog log;
+    private final Statistics statistics;
     private final McpJsonMapper json;
     private final ApiKey key;
 
-    AccessFilter(AccessLog log, McpJsonMapper json, ApiKey key) {
+    AccessFilter(AccessLog log, McpJsonMapper json, ApiKey key, Statistics statistics) {
+        this.statistics = statistics;
         this.log = log;
         this.json = json;
         this.key = key;
@@ -80,6 +88,16 @@ final class AccessFilter implements Filter {
         long t0 = System.nanoTime();
         Entry entry = new Entry();
         req.setAttribute(KEY, entry);
+        boolean rest = RestServlet.BASE.equals(req.getServletPath());
+        var request = ServletContextRequest.getServletContextRequest(req);
+        var response = request.getServletContextResponse();
+        Request.addCompletionListener(request, failure -> {
+            int status = response.getStatus();
+            boolean error = failure != null || status >= 400 || entry.failed;
+            statistics.record(new Statistics.Event(rest, entry.operation, entry.page, entry.search,
+                    entry.result == 0, error, status == 401, (System.nanoTime() - t0) / 1_000_000,
+                    Response.getContentBytesWritten(response)));
+        });
         Capture res = new Capture((HttpServletResponse) sres);
         Map<?, ?> message = null;
         Throwable thrown = null;
@@ -88,12 +106,18 @@ final class AccessFilter implements Filter {
             Enumeration<String> auth = req.getHeaders("Authorization");
             if (!key.permits(auth == null ? List.of() : Collections.list(auth))) {
                 unauthorized = true;
-                refuse(res);
+                if (rest) {
+                    res.setHeader("WWW-Authenticate", "Bearer");
+                    res.setHeader("Connection", "close");
+                    RestServlet.error(res, 401, "unauthorized");
+                } else {
+                    refuse(res);
+                }
                 return;
             }
             HttpServletRequest forward = req;
             // A declared oversize is refused by the transport unread; only what it would read is buffered.
-            if ("POST".equals(req.getMethod()) && req.getContentLengthLong() <= HttpService.MAX_REQUEST) {
+            if (!rest && "POST".equals(req.getMethod()) && req.getContentLengthLong() <= HttpService.MAX_REQUEST) {
                 byte[] head = req.getInputStream().readNBytes(HttpService.MAX_REQUEST + 1);
                 forward = new Replay(req, head);
                 if (head.length <= HttpService.MAX_REQUEST) {
@@ -106,7 +130,9 @@ final class AccessFilter implements Filter {
             throw e;
         } finally {
             try {
-                log.write(line(req, res, start, (System.nanoTime() - t0) / 1_000_000, message, entry, thrown, unauthorized));
+                String error = unauthorized ? "unauthorized" : thrown == null ? res.error() : Engine.oneLine(thrown);
+                entry.failed |= thrown != null || error != null;
+                log.write(line(req, res, start, (System.nanoTime() - t0) / 1_000_000, message, entry, thrown, error));
             } catch (RuntimeException e) {
                 log.write(new AccessLog.Line().add("ts", TS.format(start)).add("error", Engine.oneLine(e)).toString());
             }
@@ -114,11 +140,17 @@ final class AccessFilter implements Filter {
     }
 
     private String line(HttpServletRequest req, Capture res, ZonedDateTime start, long ms, Map<?, ?> message,
-                        Entry entry, Throwable thrown, boolean unauthorized) {
+                        Entry entry, Throwable thrown, String error) {
         AccessLog.Line l = new AccessLog.Line().add("ts", TS.format(start)).add("ip", req.getRemoteAddr())
                 .add("xff", req.getHeader("X-Forwarded-For")).add("ua", req.getHeader("User-Agent"));
         if (!("POST".equals(req.getMethod()) && HttpService.ENDPOINT.equals(req.getRequestURI()))) {
             l.add("http", req.getMethod()).add("path", req.getRequestURI());
+        }
+        if (RestServlet.BASE.equals(req.getServletPath())) {
+            l.add("transport", "rest").add("route", entry.operation);
+            if (entry.arguments != null) entry.arguments.forEach((k, v) -> l.add("arg." + k, render(v)));
+        } else {
+            l.add("transport", "mcp");
         }
         if (message != null) {
             String rpc = text(message.get("method"));
@@ -146,7 +178,6 @@ final class AccessFilter implements Filter {
             l.add("result", entry.result).add("unit", entry.unit);
         }
         l.add("status", thrown == null ? res.getStatus() : 500).add("ms", ms);
-        String error = unauthorized ? "unauthorized" : thrown == null ? res.error() : Engine.oneLine(thrown);
         return l.add("error", error).toString();
     }
 
