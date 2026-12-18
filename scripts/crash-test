@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 1 || -e "$1" || -L "$1" ]]; then
+    echo "Usage: $0 NEW_DIRECTORY" >&2
+    exit 2
+fi
+out=$(realpath -m -- "$1")
+cd "$(dirname "$0")/.."
+mvn -q -DskipTests package
+java -Xmx512m -cp target/test-classes:target/lexikant.jar io.github.otherfren.lexikant.SnapshotCrashProbe "$out"

@@ -1,8 +1,21 @@
 # Scaling Lexikant to 10 GB of Markdown
 
-**Status** · Proposed implementation plan, 18 December 2026. Code baseline `bebd7af`. The current server still rebuilds on startup and after changes. All performance targets below require measurement.
+**Status** · Implementation and qualification plan, 18 December 2026. Original baseline `bebd7af`. The default server retains full rebuilds. The opt-in [snapshot mode](snapshots.md) implements staged imports, incremental changes, restart recovery and bounded queries. [Development measurements](scaling-benchmark.md) document early results. The production capacity and soak gates remain open.
 
 [Current design](design.md) · [REST contract](openapi.yaml) · [Build and operations](../README.md) · [Java sources](../src/main/java/io/github/otherfren/lexikant/)
+
+## Implementation and evidence
+
+| Phase | Implemented | Local evidence |
+|---|---|---|
+| 0 – Reference | Deterministic fixtures, fingerprints, per-phase metrics, native memory and GC logs, per-type profiles | Liberty in both languages and the 54-file Chemistry pilot match the reference. Synthetic multilingual tests cover ambiguous aliases. |
+| 1 – Full import | Disk inventory, bounded parser workers, streamed graph and search construction, indexed lookups, resumable checkpoints | Both sizes that exhausted the original 1 GiB heap now import. One earlier format completed the synthetic 5 GB fixture. |
+| 2 – Recovery | Versioned build pointers, rollback, paired revisions, metadata scan and full digest verification, optional strict startup | Process restarts, invalid manifests, corrupt commits, missing dictionaries, same-time replacements and missing or replaced wiki roots |
+| 3 – Changes | Dirty paths, reverse dependencies, edge contributions, incremental counts, staged fallback | Seeded edit sequences and batches of 1,000 and 10,000 files. An alias change with 100,000 sources preserved consistent reads. |
+| 4 – Publication | Private Lucene reader, live document count verification, SQL durability barrier, retained commits and dictionary refresh | Twelve process termination points, injected write failure and incremental comparisons with clean imports |
+| 5 – Reads | Pooled leases, read deadlines, bounded relation filters, continuation tokens and disk-backed usage counters | Cross-transport continuation, deep result windows, mixed service tests and a 32-client test |
+
+The [qualification runner](scaling-benchmark.md#automated-checks) separates smoke tests, both capacity stages and the 24-hour soak. The current development host falls below the reference RAM specification. The 5 GB results on the current format, 10 GB results, long-run stability and comparison with a real Magonia export remain unverified. Keep the rollout opt-in until those checks are reviewed.
 
 ## Decision and scope
 
@@ -42,7 +55,7 @@ Use an 8-core reference machine with 32 GiB RAM, local NVMe storage and JDK 21 o
 
 An ordinary edit changes one existing page of at most 16 KiB, at most 50 references and no global analyzer settings, with at most 100 dependent pages. Time from completed file replacement, including debounce. Report high-fanout edits, cold-cache starts, background reconciliation and the largest supported page separately. A startup measurement must include the age of the served snapshot and time to verified freshness.
 
-## Current bottlenecks and owners
+## Original bottlenecks and owners
 
 | Code | Current cost | Intended change |
 |---|---|---|
@@ -58,6 +71,8 @@ An ordinary edit changes one existing page of at most 16 KiB, at most 50 referen
 ## Delivery sequence
 
 ### 0. Establish a repeatable reference
+
+[Import benchmark and initial measurements](scaling-benchmark.md)
 
 1. Add an opt-in benchmark runner under `src/test` and a documented launcher under `scripts/`. Keep multi-GB fixtures out of source control and the normal Maven test suite. Refuse to overwrite nonempty input or production data directories.
 2. Run `mvn test` and capture the current behavior on both Liberty exports, when available. Run with the wiki’s own ontology. Record known findings rather than assuming a clean baseline. Add a small synthetic Magonia fixture with Greek, Arabic, Hebrew, Japanese, accented Latin, transliterations and aliases shared by different entity types.

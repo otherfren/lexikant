@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run the scaling matrix in new scratch directories. Preserve reports on failure."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+repo = Path(__file__).resolve().parents[1]
+
+
+def source_digest():
+    digest = hashlib.sha256()
+    for path in sorted([repo / "pom.xml", *(repo / "src").rglob("*"), *(repo / "scripts").glob("*")]):
+        if path.is_file():
+            digest.update(str(path.relative_to(repo)).encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def execute(name, *cmd, **env):
+    require(source_digest() == summary["source"], "Sources changed during the series")
+    print(name, flush=True)
+    with (out / (name + ".log")).open("x") as log:
+        subprocess.run(cmd, check=True, cwd=repo, stdout=log, stderr=subprocess.STDOUT,
+                       env={**os.environ, "COMPARE": "false", **env})
+
+
+def probe(run, mode, heap):
+    if mode == "evicted":
+        # Request eviction only for closed scratch-store files. Never drop host caches.
+        for path in (run / "data").rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                with path.open("rb") as f:
+                    os.fsync(f.fileno())
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    execute(run.name + "-" + mode, "java", "-Xmx" + heap, "-cp", "target/test-classes:target/lexikant.jar",
+            "io.github.otherfren.lexikant.RestartBenchmark", wiki, run, mode)
+    result = read(run / (mode + ".json"))
+    require(result["last_verified_at"] and result["verifiedMs"] >= result["firstReadMs"], "Incomplete restart")
+    if mode == "warm":
+        require(result["firstReadMs"] < 10000, "Warm restart exceeded budget")
+
+
+def check_memory(rss):
+    require(0 < rss <= (24 if large else 20) * 1024**2, "RSS missing or above budget")
+
+
+def imports():
+    execute("generate", "scripts/scaling-fixture", wiki, *fixture)
+    high = 0
+    for i, heap in enumerate(["1g"] if smoke else ["8g", "8g", "8g", "4g"], start=1):
+        run = out / ("import-" + str(i))
+        require(shutil.disk_usage(out).free >= max(size, high) * 1.25, "Insufficient import space")
+        execute(run.name, "scripts/benchmark", wiki, run, "snapshots", HEAP=heap)
+        r = read(run / "report.json")
+        require(r["success"] and r["bytes"] == size and r["pages"] == pages and r["edges"] == 25 * pages
+                and r["sections"] == 4 * pages and r["rawReferences"] >= r["edges"], "Incomplete fixture")
+        high = max(high, r["storeBytes"], r["sampledPeak"].get("storeBytes", 0))
+        check_memory(r["peakRssKiB"])
+        require(r["importMs"] <= (7200000 if large else 3600000), "Import exceeded budget")
+        probe(run, "warm", heap)
+        probe(run, "evicted", heap)
+        summary["imports"].append(r["importMs"])
+    return high
+
+
+def traffic(name, high, clients, rate, seconds, restart=0):
+    require(shutil.disk_usage(out).free > (size + high) * 1.25, "Insufficient service space")
+    run = out / name
+    execute(name, "scripts/service-benchmark", run, *fixture, HEAP="1g" if smoke else "8g",
+            WARMUP="1" if smoke else "300", SECONDS_TO_RUN=str(seconds), RESTART_EVERY=str(restart),
+            CLIENTS=str(clients), RATE=str(rate))
+    data = read(run / "service.json")
+    results = data["timings"]
+    require(data["pages"] == pages + 1 and data["edges"] >= pages * 25, "Incomplete service fixture")
+    require(not data["rejected"] and all(not x["errors"] for x in results.values()), "Service errors")
+    require(sum(v["samples"] for k, v in results.items() if k != "visibility") == seconds * rate,
+            "Unfinished requests")
+    require(results["visibility"]["samples"] == (seconds + 4) // 5, "Missing edit probes")
+    require(len(data["recoveryMs"]) == ((seconds - 1) // restart if restart else 0), "Missing restart")
+    with (run / "resources.jsonl").open() as f:
+        rss = max(json.loads(line)["peakRssKiB"] for line in f)
+    check_memory(rss)
+    summary[name] = {k: v["p95Ms"] for k, v in results.items()}
+    if name != "saturation":
+        require(results["visibility"]["p95Ms"] < 1000, "Edit visibility exceeded budget")
+        for protocol in ("rest", "mcp"):
+            for route, bound in (("search", 200), ("page", 100), ("links", 100)):
+                key = protocol + "." + route
+                require(results[key]["p95Ms"] < bound, key + " exceeded budget")
+
+
+def matrix():
+    if args.stage in ("10gb", "soak"):
+        require(args.previous, "Supply the reviewed previous stage summary with --previous")
+        prev = read(args.previous)
+        expected = "5gb" if args.stage == "10gb" else "10gb"
+        require(prev["passed"] and prev["stage"] == expected and prev["source"] == summary["source"],
+                "Missing matching prior results")
+    if not smoke:
+        require(summary["freeBytes"] >= 250_000_000_000, "Need 250 GB free")
+        require(summary["memoryKiB"] >= 30 * 1024**2, "Use the 32 GiB reference host")
+    if args.stage == "soak":
+        traffic("soak", max(size, prev["storePeak"]), 8, 20, 86400, 3600)
+    else:
+        high = imports()
+        summary["storePeak"] = high
+        traffic("mixed", high, 8, 20, 10 if smoke else 1800, 5 if smoke else 0)
+        traffic("saturation", high, 32, args.saturation_rate, 5 if smoke else 1800)
+    require(source_digest() == summary["source"], "Sources changed during the series")
+    summary["passed"] = True
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("smoke", "5gb", "10gb", "soak"))
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--saturation-rate", type=int, default=100)
+    args = parser.parse_args()
+    smoke = args.stage == "smoke"
+    large = args.stage in ("10gb", "soak")
+    pages = 1000 if smoke else 2000000 if large else 1000000
+    size = 5000 * pages
+    fixture = ["--pages", str(pages), "--bytes", str(size), "--seed", "42"]
+    out = args.destination.absolute()
+    out.mkdir()
+    wiki = out / "wiki"
+    summary = dict(stage=args.stage, passed=False, imports=[], source=source_digest(), host=platform.platform(),
+                   cpu=next((x for x in Path("/proc/cpuinfo").read_text().splitlines() if x.startswith("model name")), ""),
+                   memoryKiB=int(Path("/proc/meminfo").read_text().split()[1]), freeBytes=shutil.disk_usage(out).free)
+    try:
+        matrix()
+    except Exception as exc:
+        summary["failure"] = str(exc)
+        sys.exit(str(exc))
+    finally:
+        (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

@@ -186,12 +186,17 @@ class EngineTest {
     }
 
     @Test
-    void aBrokenDataDirectoryIsWipedAndRebuilt() throws IOException {
+    void aBrokenGraphIsQuarantinedAndRebuilt() throws IOException {
         engine.rebuild();
         engine.close();
+        Files.writeString(data.resolve("keep.txt"), "preserve");
         Files.write(data.resolve("graph.mv.db"), new byte[] {1, 2, 3, 4, 5, 6, 7, 8});
 
         engine = Engine.open(wiki, OntologyTest.fixture(), data, null);
+        assertThat(Files.readString(data.resolve("keep.txt"))).isEqualTo("preserve");
+        try (var files = Files.list(data)) {
+            assertThat(files.anyMatch(f -> f.getFileName().toString().startsWith("graph.corrupt-"))).isTrue();
+        }
 
         assertThat(engine.rebuild()).isTrue();
         assertThat(search("Datenbank")).first().isEqualTo("begriffe/norm.md");

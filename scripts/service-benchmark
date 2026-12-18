@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 1 ]]; then
+    echo "Usage: $0 NEW_DIRECTORY [scaling-fixture options]" >&2
+    exit 2
+fi
+mkdir -- "$1"
+out=$(realpath -- "$1")
+shift
+cd "$(dirname "$0")/.."
+scripts/scaling-fixture "$out/wiki" "$@"
+mvn -q -DskipTests package
+cp target/lexikant.jar "$out/"
+cp -r target/test-classes "$out/"
+mkdir "$out/tmp"
+java "-Xmx${HEAP:-1g}" "-Djava.io.tmpdir=$out/tmp" -cp "$out/test-classes:$out/lexikant.jar" \
+    io.github.otherfren.lexikant.ServiceBenchmark "$out" "${WARMUP:-300}" "${SECONDS_TO_RUN:-1800}" \
+    "${RATE:-20}" "${CLIENTS:-8}" "$(git describe --always --dirty)" "${RESTART_EVERY:-0}"

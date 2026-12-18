@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 2 && ( $# != 3 || $3 != snapshots ) ]]; then
+    echo "Usage: $0 WIKI NEW_OUTPUT_DIRECTORY [snapshots]" >&2
+    exit 2
+fi
+wiki=$(realpath -- "$1")
+out=$(realpath -m -- "$2")
+[[ ! -e "$2" && ! -L "$2" ]] || { echo "Output already exists" >&2; exit 2; }
+cd "$(dirname "$0")/.."
+mkdir -p target
+work=$(mktemp -d target/benchmark.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+mvn -q -DskipTests package
+cp target/lexikant.jar "$work/"
+cp -r target/test-classes "$work/"
+java -Dlexikant.timing=true -XX:NativeMemoryTracking=summary -XX:+UnlockDiagnosticVMOptions -XX:+PrintNMTStatistics \
+    "-Xlog:gc*:file=$work/gc.log" "-Djava.io.tmpdir=$PWD/$work" "-Xmx${HEAP:-1g}" "-Dlexikant.compare=${COMPARE:-false}" -cp "$work/test-classes:$work/lexikant.jar" \
+    io.github.otherfren.lexikant.ScalingBenchmark "$wiki" "$out" "$(git describe --always --dirty)" "${3:-reference}" >"$work/native.log"
+cp "$work/gc.log" "$work/native.log" "$out/"

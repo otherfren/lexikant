@@ -51,11 +51,13 @@ public final class Ontology {
     private final Map<String, List<String>> enums;
     private final List<Required> required;
     private final Set<String> properties;
+    final String digest;
     private final String plainLink;
     private final List<String> linkKeys;
 
     private Ontology(Map<String, Type> types, Map<String, Predicate> predicates, Map<String, List<String>> enums,
-                     List<Required> required, Set<String> properties, String plainLink, List<String> linkKeys, List<String> unknown) {
+                     List<Required> required, Set<String> properties, String plainLink, List<String> linkKeys, List<String> unknown, String text) {
+        this.digest = VaultReader.digest(text.getBytes(StandardCharsets.UTF_8));
         this.unknown = List.copyOf(unknown);
         this.types = types;
         this.predicates = predicates;
@@ -165,7 +167,7 @@ public final class Ontology {
 
         return new Ontology(Collections.unmodifiableMap(types), Collections.unmodifiableMap(predicates),
                 Collections.unmodifiableMap(enums), List.copyOf(required),
-                strings(m.get("properties"), "properties"), plainLink, linkKeys, unknown);
+                strings(m.get("properties"), "properties"), plainLink, linkKeys, unknown, text);
     }
 
     public Map<String, Type> types() {

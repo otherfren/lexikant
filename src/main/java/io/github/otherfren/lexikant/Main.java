@@ -28,7 +28,7 @@ public final class Main {
     }
 
     public record Config(Path wikiDir, Ontology ontology, Path ontologyFile, Path dataDir, Path logDir,
-                         String bind, int port, String lang, ApiKey key, boolean acceptBaseline) {}
+                         String bind, int port, String lang, ApiKey key, boolean acceptBaseline, boolean snapshots, boolean strict) {}
 
     static final String USAGE = """
             usage: java -jar lexikant.jar <wiki-dir> --ontology FILE [options]
@@ -36,6 +36,8 @@ public final class Main {
               --port N         HTTP port (default 8765, 0 = any free port)
               --bind ADDR      listen address (default 127.0.0.1)
               --data DIR       disposable index directory (default <wiki-dir>.lexikant)
+              --snapshots      persistent incremental imports in a separate data directory
+              --strict         wait for reconciliation before serving snapshots
               --lang de|en     search language (default: the pages' most frequent lang)
               --log DIR        logs, each 5 x 10 MB (default <wiki-dir>.lexikant.log)
               --key-file FILE  API key, generated if missing or weak (default <wiki-dir>.lexikant.key)
@@ -91,7 +93,8 @@ public final class Main {
         notices(c).forEach(log::warn);
         Engine engine;
         try {
-            engine = Engine.open(c.wikiDir(), c.ontology(), c.dataDir(), c.lang());
+            engine = c.snapshots() ? Engine.openSnapshots(c.wikiDir(), c.ontology(), c.dataDir(), c.lang())
+                    : Engine.open(c.wikiDir(), c.ontology(), c.dataDir(), c.lang());
         } catch (RuntimeException e) {
             log.error("event=start_failed", e);
             access.close();
@@ -99,11 +102,24 @@ public final class Main {
             err.println("lexikant: " + e.getMessage());
             return 1;
         }
+        WikiWatcher[] watcher = new WikiWatcher[1];
+        if (c.strict()) {
+            watcher[0] = watch(c, engine);
+            if (!engine.rebuild()) {
+                if (watcher[0] != null) watcher[0].close();
+                engine.close();
+                access.close();
+                application.close();
+                err.println("lexikant: strict reconciliation failed");
+                return 1;
+            }
+        }
         HttpService http;
         try {
             engine.monitorOntology(c.logDir(), c.acceptBaseline());
             http = HttpService.start(c.bind(), c.port(), new Tools(engine), access, c.key());
         } catch (IOException e) {
+            if (watcher[0] != null) watcher[0].close();
             engine.close();
             log.error("event=start_failed", e);
             access.close();
@@ -117,7 +133,6 @@ public final class Main {
         if (exposure != null) {
             log.warn(exposure);
         }
-        WikiWatcher[] watcher = new WikiWatcher[1];
         Thread hook = new Thread(() -> {
             if (watcher[0] != null) {
                 watcher[0].close();
@@ -130,20 +145,14 @@ public final class Main {
         }, "shutdown");
         Runtime.getRuntime().addShutdownHook(hook);
 
-        if (engine.rebuild()) {
+        if (c.snapshots() && !c.strict()) watcher[0] = watch(c, engine);
+        if (c.strict() || engine.rebuild()) {
             Engine.Status st = engine.status();
             out.printf(Locale.ROOT, "ready %s pages=%d build=%.1fs%n", http.uri(), st.pages(), st.buildMs() / 1000.0);
         } else if (!engine.closing()) {
             err.println("lexikant: first build failed, serving " + http.uri() + ": " + engine.status().error());
         }
-        try {
-            watcher[0] = new WikiWatcher(c.wikiDir(), c.dataDir(), c.ontologyFile(), DEBOUNCE, engine::rebuild,
-                    () -> engine.loadOntology(c.ontologyFile()), engine::watchProblem);
-            watcher[0].start();
-        } catch (IOException e) {
-            engine.watchProblem("not watching: " + Engine.oneLine(e));
-            log.error("event=watch_failed error=\"{}\"", Engine.oneLine(e));
-        }
+        if (!c.snapshots()) watcher[0] = watch(c, engine);
         if (engine.status().watchError() != null) {
             err.println("lexikant: changes are not picked up: " + engine.status().watchError());
         }
@@ -153,6 +162,21 @@ public final class Main {
             Thread.currentThread().interrupt();
         }
         return 0;
+    }
+
+    private static WikiWatcher watch(Config c, Engine engine) {
+        if (c.snapshots()) engine.scheduleVerification(c.ontologyFile());
+        try {
+            var watcher = new WikiWatcher(c.wikiDir(), c.dataDir(), c.ontologyFile(),
+                    c.snapshots() ? Duration.ofMillis(150) : DEBOUNCE, engine::rebuild,
+                    () -> engine.loadOntology(c.ontologyFile()), engine::watchProblem);
+            if (c.snapshots()) watcher.changes(engine::enqueue);
+            watcher.start();
+            return watcher;
+        } catch (IOException e) {
+            engine.watchProblem("not watching: " + Engine.oneLine(e));
+            return null;
+        }
     }
 
     static Config parse(String[] args) {
@@ -166,7 +190,7 @@ public final class Main {
             }
             int eq = a.indexOf('=');
             String name = eq < 0 ? a : a.substring(0, eq);
-            if (a.equals("--accept-baseline")) {
+            if (Set.of("--accept-baseline", "--snapshots", "--strict").contains(a)) {
                 opts.put(a, "true");
                 continue;
             }
@@ -206,6 +230,8 @@ public final class Main {
         } catch (Ontology.Invalid e) {
             throw new Refusal("--ontology " + ontologyFile + ": " + e.getMessage().lines().findFirst().orElse("invalid"));
         }
+        if (opts.containsKey("--strict") && !opts.containsKey("--snapshots"))
+            throw new Refusal("--strict requires --snapshots");
         String lang = opts.get("--lang");
         if (lang != null && !lang.equals("de") && !lang.equals("en")) {
             throw new Refusal("--lang must be de or en, got " + lang);
@@ -224,6 +250,8 @@ public final class Main {
         String bind = opts.getOrDefault("--bind", "127.0.0.1");
         Path data = opts.containsKey("--data") ? Path.of(opts.get("--data")).toAbsolutePath().normalize()
                 : Path.of(wiki + ".lexikant");
+        if (opts.containsKey("--snapshots") && data.startsWith(wiki))
+            throw new Refusal("--snapshots requires --data outside the wiki");
         writable(data, "--data");
         Path logDir = opts.containsKey("--log") ? Path.of(opts.get("--log")).toAbsolutePath().normalize()
                 : Path.of(wiki + ".lexikant.log");
@@ -232,7 +260,7 @@ public final class Main {
                 : Path.of(wiki + ".lexikant.key");
         ApiKey key = ApiKey.load(keyFile);
         return new Config(wiki, ontology, Path.of(ontologyFile).toAbsolutePath().normalize(), data, logDir,
-                bind, port, lang, key, opts.containsKey("--accept-baseline"));
+                bind, port, lang, key, opts.containsKey("--accept-baseline"), opts.containsKey("--snapshots"), opts.containsKey("--strict"));
     }
 
     static String startedLine(URI uri, Config c) {

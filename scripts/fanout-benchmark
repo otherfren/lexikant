@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# != 1 || -e "$1" || -L "$1" ]]; then
+    echo "Usage: $0 NEW_DIRECTORY" >&2
+    exit 2
+fi
+out=$(realpath -m -- "$1")
+cd "$(dirname "$0")/.."
+mvn -q -DskipTests package
+work=$(mktemp -d target/fanout.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+cp target/lexikant.jar "$work/"
+cp -r target/test-classes "$work/"
+java "-Djava.io.tmpdir=$PWD/$work" "-Xmx${HEAP:-1g}" -cp "$work/test-classes:$work/lexikant.jar" \
+    io.github.otherfren.lexikant.FanoutBenchmark "$out" "${SOURCES:-100000}" "$(git describe --always --dirty)"

@@ -36,6 +36,8 @@ final class RestServlet extends HttpServlet {
 
     private static void send(HttpServletResponse res, Object data) throws IOException {
         byte[] body = JSON.writeValueAsBytes(data);
+        if (body.length > HttpService.MAX_REPLY)
+            throw new Tools.Failure("response exceeds 64 MiB, reduce limit or narrow filters");
         res.setContentType("application/json");
         res.setContentLength(body.length);
         res.getOutputStream().write(body);
@@ -65,9 +67,10 @@ final class RestServlet extends HttpServlet {
                 error(res, 405, "expected " + method);
                 return;
             }
-            byte[] body = req.getContentLengthLong() > HttpService.MAX_REQUEST ? null
-                    : req.getInputStream().readNBytes(HttpService.MAX_REQUEST + 1);
-            if (body == null || body.length > HttpService.MAX_REQUEST) {
+            // Consume a bounded prefix even with Content-Length. Closing while the client is still
+            // sending the last bytes of a slightly oversized request can reset the 413 response.
+            byte[] body = req.getInputStream().readNBytes(HttpService.MAX_REQUEST + 1);
+            if (body.length > HttpService.MAX_REQUEST) {
                 res.setHeader("Connection", "close");
                 error(res, 413, "request exceeds 1 MiB");
                 return;

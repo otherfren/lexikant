@@ -95,4 +95,26 @@ class StatisticsTest {
             assertThat(Files.readString(file.file(0))).isEqualTo(previous + "next");
         }
     }
+
+    @Test
+    void spilledCountsCombineRepeatedPathsAndSurviveRestart() throws Exception {
+        try (var stats = at("2023-12-31T22:15:00Z")) {
+            for (int i = 0; i < PageCounts.LIMIT * 2; i++) {
+                stats.record(new Statistics.Event(false, "wiki_get", i + ".md", false, false, false, false, 1, 1));
+            }
+            stats.record(VIEW);
+        }
+        try (var stats = at("2023-12-31T22:30:00Z")) {
+            stats.record(VIEW);
+        }
+        try (var ignored = at("2023-12-31T23:01:00Z")) {}
+        for (String line : Files.readAllLines(dir.resolve("statistics.0.log"))) {
+            var json = StateFile.JSON.readTree(line);
+            assertThat(json.get("unique_pages").asInt()).isEqualTo(PageCounts.LIMIT * 2 + 1);
+            assertThat(json.get("top_pages").get(0).get("views").asInt()).isEqualTo(2);
+        }
+        try (var files = Files.list(dir)) {
+            assertThat(files.noneMatch(f -> f.toString().endsWith(".counts"))).isTrue();
+        }
+    }
 }

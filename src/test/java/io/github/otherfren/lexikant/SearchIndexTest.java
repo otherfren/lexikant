@@ -316,4 +316,18 @@ class SearchIndexTest {
         assertThat(paths("Eigentums")).containsExactly("a.md");
         assertThat(index.dictionarySize()).isZero();
     }
+
+    @Test
+    void keysetContinuesBeyondTheOffsetWindow() {
+        List<Model.Node> nodes = java.util.stream.IntStream.range(10000, 20004)
+                .mapToObj(i -> new Model.Node("p" + i + ".md", "p" + i, "entry", "title", "", "en",
+                        List.of(), List.of(), Map.of(), "", List.of(new Model.Section(0, "", "word"))))
+                .toList();
+        index.rebuild(new Graph(nodes, List.of(), List.of()), "en");
+        var filter = new Filter("entry", null, null, null, null);
+        var after = new Continuation("revision", "filter", "p20000.md", 0, 0, null, null, false, null);
+        Result page = index.search("", filter, 0, 3, null, after);
+        assertThat(paths(page)).containsExactly("p20001.md", "p20002.md", "p20003.md");
+        assertThat(page.more()).isFalse();
+    }
 }

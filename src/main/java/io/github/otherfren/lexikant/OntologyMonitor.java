@@ -49,11 +49,15 @@ final class OntologyMonitor {
     List<Warning> hints() { return hints; }
 
     void published(Ontology ontology, Graph graph) {
+        Map<String, Integer> counts = new TreeMap<>();
+        graph.findings().forEach(f -> counts.merge(f.kind(), 1, Integer::sum));
+        published(ontology, graph.nodes().size(), graph.edges().size(), counts, reciprocity(ontology, graph));
+    }
+
+    void published(Ontology ontology, int pages, int edges, Map<String, Integer> counts, List<Warning> suggestions) {
         try {
-            Map<String, Integer> counts = new TreeMap<>();
-            graph.findings().forEach(f -> counts.merge(f.kind(), 1, Integer::sum));
             Snapshot now = new Snapshot(wiki, ontology.types(), ontology.predicates(), ontology.linkKeys(),
-                    ontology.plainLink(), graph.nodes().size(), graph.edges().size(), counts);
+                    ontology.plainLink(), pages, edges, counts);
             List<Warning> next = new ArrayList<>();
             for (String field : ontology.unknownFields()) {
                 next.add(new Warning("unknown_field", field, null, "unrecognized"));
@@ -64,7 +68,6 @@ final class OntologyMonitor {
                 }
             }
             if (baseline != null) compare(baseline, now, next);
-            List<Warning> suggestions = reciprocity(ontology, graph);
             report(next, warnings);
             report(suggestions, hints);
             warnings = List.copyOf(next);

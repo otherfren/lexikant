@@ -2,7 +2,6 @@
 package io.github.otherfren.lexikant;
 
 import io.github.otherfren.lexikant.H2Store.FindingGroup;
-import io.github.otherfren.lexikant.H2Store.FindingItem;
 import io.github.otherfren.lexikant.SearchIndex.Filter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -63,6 +62,7 @@ public final class Tools {
                                         "required", List.of("target"),
                                         "description", "only pages linking to target"),
                                 "limit", prop("integer", "page size, 1-50 (default 10)"),
+                                "continuation", prop("string", "snapshot scan: start or next_continuation"),
                                 "cursor", Map.of("type", List.of("integer", "string"), "description", "a previous reply's next_cursor")),
                                 List.of()),
                         this::search),
@@ -92,6 +92,7 @@ public final class Tools {
                                         "description", "default both"),
                                 "predicate", prop("string", "only edges under this predicate"),
                                 "limit", prop("integer", "page size, 1-500 (default 100)"),
+                                "continuation", prop("string", "snapshot scan: start or next_continuation"),
                                 "cursor", prop("integer", "continue after this many edges")), List.of("path")),
                         this::links),
                 new Def("wiki_neighbors", """
@@ -111,12 +112,14 @@ public final class Tools {
                         this::neighbors),
                 new Def("wiki_resolve", """
                         What `[[name]]` binds to under this wiki's link rules. `exact` is the bound page or null; \
-                        `candidates` lists every page the name could mean, `via` saying how it matched (path, \
+                        `candidates` lists possible pages in path order, `via` saying how it matched (path, \
                         title, alias, stem). Candidates without `exact` mean the name is ambiguous. With `predicate`, \
                         binds as a link under it would: several candidates narrow to the one of its `to` types, and \
                         `narrowed` says the binding came from that.""",
                         schema(Map.of(
                                 "name", prop("string", "the name as written inside the brackets"),
+                                "limit", prop("integer", "candidate page size (1-500)"),
+                                "cursor", prop("string", "continue after this candidate path"),
                                 "predicate", prop("string", "bind as a typed link under this predicate")), List.of("name")),
                         this::resolve),
                 new Def("wiki_props", """
@@ -137,6 +140,7 @@ public final class Tools {
                         schema(Map.of(
                                 "limit", prop("integer", "how many of each list, 1-500 (default 100)"),
                                 "kind", prop("string", "only this finding kind"),
+                                "continuation", prop("string", "snapshot scan with kind: start or next_continuation"),
                                 "cursor", prop("integer", "with kind: continue after this many items")), List.of()),
                         this::health));
     }
@@ -169,19 +173,24 @@ public final class Tools {
         String type = str(a, "type");
         String folder = str(a, "folder");
         return building(() -> engine.read(s -> {
-            Set<String> paths = null;
+            Continuation after = Continuation.read(engine.revision(), "search", a);
+            SearchIndex.Relation links = null;
             if (target != null) {
-                String to = s.store().resolve(target).path();
+                String to = s.store().resolvePage(target, null, null, 0).resolution().path();
                 if (to == null) {
                     throw new Failure("relation target not found: " + target);
                 }
-                paths = s.store().sourcesLinkingTo(to, blankToNull(predicate));
+                links = new SearchIndex.Relation(s.store(), to, blankToNull(predicate));
             }
-            SearchIndex.Result r = s.index().search(query, new Filter(type, folder, tags, props, paths), offset, limit);
+            SearchIndex.Result r = s.index().search(query, new Filter(type, folder, tags, props, null), offset, limit, links, after);
             List<Map<String, Object>> hits = new ArrayList<>();
             for (SearchIndex.Hit h : r.hits()) {
                 hits.add(row("path", h.path(), "title", h.title(), "type", h.type(), "heading", h.heading(),
                         "snippet", h.snippet(), "score", h.score()));
+            }
+            if (after != null) {
+                return reply("wiki_search", "hits", hits, "next_continuation",
+                        r.more() ? after.after(r.hits().getLast()) : null, "index_building", false);
             }
             return reply("wiki_search", "hits", hits, "next_cursor", r.more() ? offset + hits.size() : null,
                     "index_building", false);
@@ -225,12 +234,18 @@ public final class Tools {
         int offset = Math.max(0, integer(a, "cursor") == null ? 0 : integer(a, "cursor"));
         return building(() -> engine.read(s -> {
             known(s, path);
-            H2Store.Links l = s.store().links(path, direction, predicate, offset, limit);
+            Continuation after = Continuation.read(engine.revision(), "links", a);
+            H2Store.Links l = s.store().links(path, direction, predicate, offset, after == null ? limit : limit + 1, after);
             List<Map<String, Object>> edges = new ArrayList<>();
             for (H2Store.Link e : l.items()) {
+                if (edges.size() == limit) break;
                 edges.add(row("path", e.path(), "predicate", e.predicate(), "header", e.header(),
                         "direction", e.direction(), "title", e.title(), "type", e.type(), "section", e.section(),
                         "locator", e.locator()));
+            }
+            if (after != null) {
+                return reply("wiki_links", "edges", edges, "total", l.total(), "next_continuation",
+                        l.items().size() > limit ? after.after(l.items().get(limit - 1)) : null, "index_building", false);
             }
             Integer next = offset + edges.size() < l.total() ? offset + edges.size() : null;
             return reply("wiki_links", "edges", edges, "total", l.total(), "next_cursor", next, "index_building", false);
@@ -267,12 +282,19 @@ public final class Tools {
         String name = required(a, "name");
         String predicate = blankToNull(str(a, "predicate"));
         Map<String, Object> out = building(() -> engine.read(s -> {
-            H2Store.Resolved r = s.store().resolve(name, predicate);
+            boolean paged = a.containsKey("cursor") || a.containsKey("limit") || engine.revision() != null;
+            int limit = paged ? clamp(integer(a, "limit"), MAX_LIMIT, MAX_LIMIT) : Integer.MAX_VALUE;
+            var page = s.store().resolvePage(name, predicate, str(a, "cursor"), limit);
+            H2Store.Resolved r = page.resolution();
             List<Map<String, Object>> candidates = new ArrayList<>();
             r.candidates().forEach(c -> candidates.add(row("path", c.path(), "via", c.key(), "title", c.title(),
                     "type", c.type())));
             Map<String, Object> m = reply("wiki_resolve", "name", name, "exact", r.path(), "candidates", candidates,
                     "index_building", false);
+            if (paged) {
+                m.put("candidates_total", page.total());
+                m.put("next_cursor", page.next());
+            }
             if (predicate != null) {
                 m.put("narrowed", r.narrowed());
             }
@@ -305,42 +327,40 @@ public final class Tools {
     }
 
     Map<String, Object> health(Map<String, Object> a) {
+        return engine.consistent(() -> healthSnapshot(a));
+    }
+
+    private Map<String, Object> healthSnapshot(Map<String, Object> a) {
         int limit = clamp(integer(a, "limit"), DEFAULT_LIMIT, MAX_LIMIT);
         String kind = blankToNull(str(a, "kind"));
         Integer cursor = integer(a, "cursor");
-        if (cursor != null && kind == null) {
+        if ((cursor != null || a.containsKey("continuation")) && kind == null) {
             throw new Failure("cursor: needs a kind");
         }
         int offset = cursor == null ? 0 : Math.max(0, cursor);
         Map<String, Object> out = building(() -> engine.read(s -> {
+            Continuation after = Continuation.read(engine.revision(), "health", a);
+            String next = null;
             List<Map<String, Object>> dangling = new ArrayList<>();
             int danglingTotal = 0;
             if (kind == null || kind.equals(DANGLING)) {
-                Map<String, List<String>> byName = new LinkedHashMap<>();
-                for (FindingGroup g : s.store().findings(DANGLING, Integer.MAX_VALUE)) {
-                    for (FindingItem i : g.items()) {
-                        int at = i.detail().indexOf(" -> ");
-                        String name = at < 0 ? i.detail() : i.detail().substring(at + 4);
-                        List<String> from = byName.computeIfAbsent(name, k -> new ArrayList<>());
-                        if (!from.contains(i.path())) {
-                            from.add(i.path());
-                        }
+                var page = s.store().dangling(offset, limit, after);
+                danglingTotal = page.total();
+                for (var item : page.items()) {
+                    if (dangling.size() == limit) {
+                        var last = page.items().get(limit - 1);
+                        next = after.after(last.name(), last.count());
+                        break;
                     }
+                    dangling.add(row("name", item.name(), "from", item.examples(), "from_total", item.count()));
                 }
-                danglingTotal = byName.size();
-                byName.entrySet().stream()
-                        .sorted(Map.Entry.<String, List<String>>comparingByValue((x, y) -> y.size() - x.size())
-                                .thenComparing(Map.Entry.comparingByKey()))
-                        .skip(offset)
-                        .limit(limit)
-                        .forEach(e -> dangling.add(row("name", e.getKey(),
-                                "from", List.copyOf(e.getValue().subList(0, Math.min(limit, e.getValue().size()))),
-                                "from_total", e.getValue().size())));
             }
             List<String> orphans = new ArrayList<>();
             int orphansTotal = 0;
             if (kind == null || kind.equals(ORPHAN)) {
-                for (FindingGroup g : s.store().findings(ORPHAN, offset, limit)) {
+                var slice = s.store().slice(ORPHAN, offset, limit, after);
+                next = slice.next();
+                for (FindingGroup g : slice.groups()) {
                     orphansTotal = g.total();
                     g.items().forEach(i -> orphans.add(i.path()));
                 }
@@ -349,7 +369,9 @@ public final class Tools {
             int kindTotal = kind == null ? 0 : kind.equals(DANGLING) ? danglingTotal : orphansTotal;
             int returned = kind == null ? 0 : kind.equals(DANGLING) ? dangling.size() : orphans.size();
             if (kind == null || !(kind.equals(DANGLING) || kind.equals(ORPHAN))) {
-                for (FindingGroup g : s.store().findings(kind, offset, limit)) {
+                var slice = s.store().slice(kind, offset, limit, after);
+                next = slice.next();
+                for (FindingGroup g : slice.groups()) {
                     if (g.kind().equals(DANGLING) || g.kind().equals(ORPHAN)) {
                         continue;
                     }
@@ -362,16 +384,18 @@ public final class Tools {
             }
             Map<String, Object> r = reply("wiki_health", "dangling", dangling, "dangling_total", danglingTotal,
                     "orphans", orphans, "orphans_total", orphansTotal, "findings", findings, "index_building", false);
-            if (kind != null) {
+            if (after != null) r.put("next_continuation", next);
+            else if (kind != null) {
                 r.put("next_cursor", offset + returned < kindTotal ? offset + returned : null);
             }
             return r;
         }), () -> reply("wiki_health", "dangling", List.of(), "dangling_total", 0, "orphans", List.of(),
                 "orphans_total", 0, "findings", List.of(), "index_building", true));
         if (kind != null) {
-            out.putIfAbsent("next_cursor", null);
+            out.putIfAbsent(a.containsKey("continuation") ? "next_continuation" : "next_cursor", null);
         }
         var status = status(engine.status());
+        engine.freshness(status);
         status.put("ontology_warnings", engine.warnings());
         status.put("ontology_hints", engine.hints());
         out.put("status", status);

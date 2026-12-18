@@ -37,6 +37,8 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.IndexCommit;
+import org.apache.lucene.index.IndexDeletionPolicy;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.Term;
@@ -47,6 +49,7 @@ import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.FuzzyQuery;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -123,6 +126,11 @@ public final class SearchIndex implements AutoCloseable {
 
         LangSearcher(IndexReader reader, String lang, Set<String> dictionary) {
             super(reader);
+            // Throw on expiry so a timed out search cannot return a partial page or cursor.
+            setTimeout(() -> {
+                ReadBudget.remaining();
+                return false;
+            });
             this.lang = lang;
             this.dictionary = dictionary;
             this.queryAnalyzer = analyzer(lang, null);
@@ -131,7 +139,10 @@ public final class SearchIndex implements AutoCloseable {
     }
 
     private final Directory directory;
-    private final SearcherManager manager;
+    private volatile SearcherManager manager;
+    // Accessed only by the serialized snapshot writer.
+    private IndexWriter incremental;
+    private String retainedRevision;
 
     private SearchIndex(Directory directory, SearcherManager manager) {
         this.directory = directory;
@@ -147,15 +158,7 @@ public final class SearchIndex implements AutoCloseable {
                         w.commit();
                     }
                 }
-                return new SearchIndex(dir, new SearcherManager(dir, new SearcherFactory() {
-                    @Override
-                    public IndexSearcher newSearcher(IndexReader reader, IndexReader previous) throws IOException {
-                        Map<String, String> data = ((DirectoryReader) reader).getIndexCommit().getUserData();
-                        String words = data.getOrDefault(DICTIONARY_KEY, "");
-                        Set<String> dictionary = words.isEmpty() ? Set.of() : Set.of(words.split("\n"));
-                        return new LangSearcher(reader, data.getOrDefault(LANG_KEY, "de"), dictionary);
-                    }
-                }));
+                return new SearchIndex(dir, readers(dir, null, null));
             } catch (IOException | RuntimeException e) {
                 dir.close();
                 throw e;
@@ -165,11 +168,38 @@ public final class SearchIndex implements AutoCloseable {
         }
     }
 
+    private static SearcherManager readers(Directory dir, String revision, Set<String> existing) throws IOException {
+        return new SearcherManager(dir, new SearcherFactory() {
+            @Override
+            public IndexSearcher newSearcher(IndexReader reader, IndexReader previous) throws IOException {
+                Map<String, String> data = ((DirectoryReader) reader).getIndexCommit().getUserData();
+                if (revision != null && !revision.equals(data.get("revision")))
+                    throw new IOException("Unexpected Lucene revision");
+                String words = data.getOrDefault(DICTIONARY_KEY, "");
+                Set<String> dictionary = existing;
+                if (dictionary == null && data.containsKey("dictionary_sha256")) {
+                    var disk = new DiskDictionary(((FSDirectory) dir).getDirectory().getParent());
+                    if (!disk.digest.equals(data.get("dictionary_sha256"))) throw new IOException("Damaged dictionary");
+                    dictionary = disk;
+                }
+                if (dictionary == null) dictionary = words.isEmpty() ? Set.of() : Set.of(words.split("\n"));
+                return new LangSearcher(reader, data.getOrDefault(LANG_KEY, "de"), dictionary);
+            }
+        });
+    }
+
     @Override
     public void close() {
         try {
-            manager.close();
-            directory.close();
+            try {
+                if (incremental != null) incremental.rollback();
+            } finally {
+                try {
+                    manager.close();
+                } finally {
+                    directory.close();
+                }
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -178,23 +208,56 @@ public final class SearchIndex implements AutoCloseable {
     // a written index that searchers see only after commit(); rollback() after commit() does nothing
     public final class Pending {
         private final IndexWriter writer;
+        private final String revision;
+        private SearcherManager ready;
         private boolean done;
 
-        private Pending(IndexWriter writer) {
+        private Pending(IndexWriter writer, String revision) {
             this.writer = writer;
+            this.revision = revision;
         }
 
         public void commit() {
+            commitDisk();
+            refresh();
+        }
+
+        void commitDisk() {
             try {
                 writer.commit();
-                writer.close();
-                done = true;
+                if (writer == incremental) {
+                    ready = readers(directory, revision, words());
+                } else {
+                    writer.close();
+                    done = true;
+                }
             } catch (IOException e) {
                 rollback();
                 throw new UncheckedIOException("index commit failed", e);
             }
+        }
+
+        void verifyDocuments(long expected) throws IOException {
+            IndexSearcher searcher = ready.acquire();
             try {
-                manager.maybeRefreshBlocking();
+                if (searcher.getIndexReader().numDocs() != expected)
+                    throw new IOException("Unexpected number of indexed sections");
+            } finally {
+                ready.release(searcher);
+            }
+        }
+
+        void refresh() {
+            try {
+                if (ready != null) {
+                    SearcherManager previous = manager;
+                    manager = ready;
+                    ready = null;
+                    done = true;
+                    previous.close();
+                } else {
+                    manager.maybeRefreshBlocking();
+                }
             } catch (IOException e) {
                 throw new UncheckedIOException("index refresh failed", e);
             }
@@ -206,7 +269,12 @@ public final class SearchIndex implements AutoCloseable {
             }
             done = true;
             try {
-                writer.rollback();
+                if (writer == incremental) incremental = null;
+                try {
+                    writer.rollback();
+                } finally {
+                    if (ready != null) ready.close();
+                }
             } catch (IOException e) {
                 throw new UncheckedIOException("index rollback failed", e);
             }
@@ -222,24 +290,114 @@ public final class SearchIndex implements AutoCloseable {
             throw new IllegalArgumentException("lang must be de or en: " + lang);
         }
         Set<String> dictionary = lang.equals("de") ? dictionary(graph) : Set.of();
+        return prepare(graph.nodes(), lang, dictionary, null, "", List.of());
+    }
+
+    private IndexCommit commit(String revision) throws IOException {
+        for (IndexCommit commit : DirectoryReader.listCommits(directory)) {
+            if (revision.equals(commit.getUserData().get("revision"))) return commit;
+        }
+        throw new IOException("Missing Lucene revision " + revision);
+    }
+
+    // H2 decides which commit is authoritative, including after a crash between commits.
+    private IndexDeletionPolicy retain(String previous) {
+        retainedRevision = previous;
+        return new IndexDeletionPolicy() {
+            @Override
+            public void onInit(List<? extends IndexCommit> commits) {}
+
+            @Override
+            public void onCommit(List<? extends IndexCommit> commits) throws IOException {
+                for (IndexCommit c : commits) {
+                    if (c != commits.getLast() && !retainedRevision.equals(c.getUserData().get("revision"))) c.delete();
+                }
+            }
+        };
+    }
+
+    void recover(String revision) throws IOException {
+        IndexCommit selected = commit(revision);
+        if (selected.getGeneration() == DirectoryReader.listCommits(directory).getLast().getGeneration()) return;
+        IndexWriterConfig config = new IndexWriterConfig().setOpenMode(IndexWriterConfig.OpenMode.APPEND)
+                .setIndexCommit(selected).setIndexDeletionPolicy(retain(revision)).setCommitOnClose(false);
+        try (IndexWriter writer = new IndexWriter(directory, config)) {
+            writer.setLiveCommitData(selected.getUserData().entrySet());
+            writer.commit();
+        }
+        manager.maybeRefreshBlocking();
+    }
+
+    String dictionaryDigest() {
+        if (words() instanceof DiskDictionary disk) return disk.digest;
+        return VaultReader.digest(String.join("\n", new java.util.TreeSet<>(words()))
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    void verify(SnapshotGraph.Summary summary) throws IOException {
+        boolean matches = withSearcher(s -> s.lang.equals(summary.language())
+                && s.getIndexReader().numDocs() == summary.documents()
+                && summary.revision().equals(((DirectoryReader) s.getIndexReader()).getIndexCommit()
+                        .getUserData().get("revision")));
+        if (!matches || !dictionaryDigest().equals(summary.dictionaryDigest()))
+            throw new IOException("Search metadata mismatch");
+    }
+
+    Set<String> words() {
+        return withSearcher(s -> s.dictionary);
+    }
+
+    private static final class MergeScheduler extends org.apache.lucene.index.ConcurrentMergeScheduler {
+        @Override
+        protected void doMerge(MergeSource source, org.apache.lucene.index.MergePolicy.OneMerge merge) throws IOException {
+            long started = ImportTiming.start();
+            try {
+                super.doMerge(source, merge);
+            } finally {
+                ImportTiming.MERGE.finish(started);
+            }
+        }
+    }
+
+    Pending prepare(Iterable<Node> nodes, String lang, Set<String> dictionary, String previous,
+                    String revision, Iterable<String> removed) {
         // without commitOnClose(false) a failed rebuild would commit its half index on close
-        IndexWriterConfig config = new IndexWriterConfig(analyzer(lang, dictionary))
-                .setOpenMode(IndexWriterConfig.OpenMode.CREATE).setCommitOnClose(false);
         IndexWriter w;
         try {
-            w = new IndexWriter(directory, config);
+            if (previous != null && incremental != null) {
+                retainedRevision = previous;
+                w = incremental;
+            } else {
+                IndexWriterConfig config = new IndexWriterConfig(analyzer(lang, dictionary))
+                        .setOpenMode(previous == null ? IndexWriterConfig.OpenMode.CREATE : IndexWriterConfig.OpenMode.APPEND)
+                        .setRAMBufferSizeMB(32).setCommitOnClose(false);
+                if (previous != null || !revision.isEmpty()) {
+                    var scheduler = new MergeScheduler();
+                    scheduler.setMaxMergesAndThreads(4, 2);
+                    config.setMergeScheduler(scheduler);
+                }
+                if (previous != null) config.setIndexCommit(commit(previous)).setIndexDeletionPolicy(retain(previous));
+                w = new IndexWriter(directory, config);
+                if (previous != null) incremental = w;
+            }
         } catch (IOException e) {
             throw new UncheckedIOException("index rebuild failed", e);
         }
-        Pending pending = new Pending(w);
+        Pending pending = new Pending(w, revision);
         try {
-            for (Node n : graph.nodes()) {
+            for (String path : removed) w.deleteDocuments(new Term(PATH, path));
+            for (Node n : nodes) {
                 List<Section> sections = n.sections().isEmpty() ? List.of(new Section(0, "", "")) : n.sections();
                 for (Section s : sections) {
+                    long started = ImportTiming.start();
                     w.addDocument(document(n, s, lang));
+                    ImportTiming.LUCENE_DOCUMENT.finish(started);
                 }
             }
-            w.setLiveCommitData(Map.of(LANG_KEY, lang, DICTIONARY_KEY, String.join("\n", dictionary)).entrySet());
+            Map<String, String> metadata = new HashMap<>(Map.of(LANG_KEY, lang, "revision", revision));
+            if (dictionary instanceof DiskDictionary disk) metadata.put("dictionary_sha256", disk.digest);
+            else metadata.put(DICTIONARY_KEY, String.join("\n", dictionary));
+            w.setLiveCommitData(metadata.entrySet());
             w.prepareCommit();
             return pending;
         } catch (IOException | RuntimeException e) {
@@ -256,7 +414,13 @@ public final class SearchIndex implements AutoCloseable {
         return withSearcher(s -> parse(text, s));
     }
 
+    record Relation(H2Store store, String path, String predicate) {}
+
     public Result search(String query, Filter filter, int offset, int limit) {
+        return search(query, filter, offset, limit, null, null);
+    }
+
+    Result search(String query, Filter filter, int offset, int limit, Relation relation, Continuation continuation) {
         int lim = limit <= 0 ? DEFAULT_LIMIT : Math.min(limit, MAX_LIMIT);
         int off = Math.max(0, offset);
         if (off > MAX_OFFSET) {
@@ -264,45 +428,67 @@ public final class SearchIndex implements AutoCloseable {
         }
         Filter f = filter == null ? Filter.NONE : filter;
         boolean scored = query != null && !query.isBlank();
-        if (!scored && f.isEmpty()) {
+        if (!scored && f.isEmpty() && relation == null) {
             return new Result(List.of(), false);
         }
         try {
-            return withSearcher(s -> hits(s, query, f, off, lim));
+            return withSearcher(s -> hits(s, query, f, off, lim, relation, continuation));
         } catch (IndexSearcher.TooManyClauses | TooComplexToDeterminizeException e) {
             throw new IllegalArgumentException("query: too many terms");
         }
     }
 
-    private Result hits(LangSearcher s, String query, Filter f, int off, int lim) throws IOException {
+    private Result hits(LangSearcher s, String query, Filter f, int off, int lim, Relation relation, Continuation continuation) throws IOException {
         boolean scored = query != null && !query.isBlank();
         Query text = scored ? parse(query, s) : new MatchAllDocsQuery();
         BooleanQuery.Builder b = new BooleanQuery.Builder().add(text, Occur.MUST);
         filters(f).forEach(q -> b.add(q, Occur.FILTER));
+        if (relation != null) {
+            b.add(new RelationQuery(s, relation.store(), relation.path(), relation.predicate()), Occur.FILTER);
+        }
         Query q = b.build();
         Set<String> terms = scored ? terms(text) : Set.of();
 
         int need = off + lim + 1;
-        int n = Math.max(need * 3, 30);
+        int n = Math.clamp(need * 3, 32, 1024);
         List<ScoreDoc> picked = new ArrayList<>();
-        while (true) {
-            TopDocs top = scored ? s.search(q, n)
-                    : s.search(q, n, new Sort(new SortField(PATH, SortField.Type.STRING), new SortField(ORD, SortField.Type.LONG)));
-            picked.clear();
-            Map<String, Integer> perPage = new HashMap<>();
+        Map<String, Integer> perPage = new HashMap<>();
+        Sort sort = new Sort(new SortField(PATH, SortField.Type.STRING), new SortField(ORD, SortField.Type.LONG));
+        boolean deep = continuation != null;
+        if (deep && scored) {
+            sort = new Sort(SortField.FIELD_SCORE, new SortField(PATH, SortField.Type.STRING),
+                    new SortField(ORD, SortField.Type.LONG));
+        }
+        ScoreDoc after = null;
+        if (deep && continuation.path() != null && s.getIndexReader().maxDoc() > 0) {
+            Object[] fields = scored
+                    ? new Object[]{continuation.score(), new BytesRef(continuation.path()), (long) continuation.section()}
+                    : new Object[]{new BytesRef(continuation.path()), (long) continuation.section()};
+            after = new FieldDoc(s.getIndexReader().maxDoc() - 1, continuation.score(), fields);
+        }
+        while (picked.size() < need) {
+            TopDocs top = scored && !deep ? s.searchAfter(after, q, n) : s.searchAfter(after, q, n, sort, scored);
+            Map<String, Set<Integer>> best = new HashMap<>();
             for (ScoreDoc sd : top.scoreDocs) {
                 String path = s.storedFields().document(sd.doc, Set.of(PATH)).get(PATH);
-                if (perPage.merge(path, 1, Integer::sum) <= PER_PAGE) {
-                    picked.add(sd);
-                    if (picked.size() == need) {
-                        break;
+                if (deep) {
+                    // Earlier sections may precede the continuation. Check the two winners for this
+                    // page under the same query and sort, keeping only one batch of membership data.
+                    Set<Integer> docs = best.get(path);
+                    if (docs == null) {
+                        Query page = new BooleanQuery.Builder().add(q, Occur.MUST)
+                                .add(new TermQuery(new Term(PATH, path)), Occur.FILTER).build();
+                        docs = new java.util.HashSet<>();
+                        for (var hit : s.search(page, PER_PAGE, sort).scoreDocs) docs.add(hit.doc);
+                        best.put(path, docs);
                     }
-                }
+                    if (!docs.contains(sd.doc)) continue;
+                } else if (perPage.merge(path, 1, Integer::sum) > PER_PAGE) continue;
+                picked.add(sd);
+                if (picked.size() == need) break;
             }
-            if (picked.size() == need || top.scoreDocs.length < n) {
-                break;
-            }
-            n *= 4;
+            if (top.scoreDocs.length < n) break;
+            after = top.scoreDocs[n - 1];
         }
         List<Hit> hits = new ArrayList<>();
         for (ScoreDoc sd : picked.subList(Math.min(off, picked.size()), Math.min(off + lim, picked.size()))) {
@@ -321,11 +507,12 @@ public final class SearchIndex implements AutoCloseable {
 
     private <T> T withSearcher(SearcherFunction<T> fn) {
         try {
-            IndexSearcher s = manager.acquire();
+            SearcherManager selected = manager;
+            IndexSearcher s = selected.acquire();
             try {
                 return fn.apply((LangSearcher) s);
             } finally {
-                manager.release(s);
+                selected.release(s);
             }
         } catch (IOException e) {
             throw new UncheckedIOException("search failed", e);
@@ -478,16 +665,19 @@ public final class SearchIndex implements AutoCloseable {
         };
     }
 
-    static Set<String> dictionary(Graph graph) {
-        Map<String, Integer> counts = new HashMap<>();
-        Analyzer words = new Analyzer() {
+    private static Analyzer wordAnalyzer() {
+        return new Analyzer() {
             @Override
             protected TokenStreamComponents createComponents(String field) {
                 StandardTokenizer source = new StandardTokenizer();
                 return new TokenStreamComponents(source, new LowerCaseFilter(source));
             }
         };
-        try (words) {
+    }
+
+    static Set<String> dictionary(Graph graph) {
+        Map<String, Integer> counts = new HashMap<>();
+        try (Analyzer words = wordAnalyzer()) {
             for (Node n : graph.nodes()) {
                 count(words, n.title(), counts);
                 for (Section s : n.sections()) {
@@ -504,6 +694,17 @@ public final class SearchIndex implements AutoCloseable {
             }
         });
         return out;
+    }
+
+    static Map<String, Integer> words(Node n) {
+        Map<String, Integer> counts = new HashMap<>();
+        try (Analyzer words = wordAnalyzer()) {
+            count(words, n.title(), counts);
+            for (Section section : n.sections()) count(words, section.text(), counts);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return counts;
     }
 
     private static void count(Analyzer words, String text, Map<String, Integer> counts) throws IOException {

@@ -38,6 +38,7 @@ public final class HttpService implements AutoCloseable {
 
     public static final String ENDPOINT = "/mcp";
     static final int MAX_REQUEST = 1 << 20;
+    static final int MAX_REPLY = 64 << 20;
 
     private static final Logger LOG = LoggerFactory.getLogger(HttpService.class);
     private static final ToolAnnotations READ_ONLY = new ToolAnnotations(null, true, false, true, false, null);
@@ -176,6 +177,8 @@ public final class HttpService implements AutoCloseable {
                 resultSize(d.name(), reply, entry);
             }
             String text = json.writeValueAsString(reply);
+            if (text.length() > MAX_REPLY / 3 && text.getBytes(StandardCharsets.UTF_8).length > MAX_REPLY)
+                throw new Tools.Failure("response exceeds 64 MiB, reduce limit or narrow filters");
             return CallToolResult.builder().addTextContent(text).isError(false).build();
         } catch (Tools.Failure f) {
             if (entry != null) entry.failed = true;

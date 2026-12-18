@@ -10,7 +10,7 @@ BM25 index in Lucene, serves both read-only over MCP and REST (HTTP), and rebuil
 files change. The wiki directory is the source of truth and is never written.
 
 ```
-java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--key-file FILE] [--lang de|en]
+java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--key-file FILE] [--lang de|en] [--snapshots [--strict]]
 ```
 
 ## Decisions
@@ -28,8 +28,8 @@ java -jar lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--da
 | Language | One language per instance, from the pages' `lang`, `--lang` overrides. Titles and aliases are additionally indexed with the other language's analyzer. |
 | API key | Sibling of the wiki: `<wiki-dir>.lexikant.key`, `--key-file` overrides. See [API key](#api-key). |
 | Access log | Sibling of the wiki: `<wiki-dir>.lexikant.log/`, `--log` overrides. See [Access log](#access-log). |
-| Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Disposable: unopenable stores are wiped once. A lock file keeps a second instance out. |
-| Updates | File watcher, debounce, full rebuild. Readers see the old state until the swap. A directory the watcher cannot watch (permission, inotify limit) or a vanished wiki shows in `wiki_health` as `status.watch_error`. |
+| Data directory | Sibling of the wiki: `<wiki-dir>.lexikant/`, `--data` overrides. Not writable: refuse to start, naming `--data`. Corrupt legacy graph files are quarantined. Snapshot builds are isolated. A lock file keeps a second instance out. |
+| Updates | The file watcher coalesces changes. The default mode rebuilds and snapshot mode updates affected pages. Readers see the old state until the swap. A directory the watcher cannot watch (permission, inotify limit) or a vanished wiki shows in `wiki_health` as `status.watch_error`. |
 | Tool names | Mirror moltrepublic's read tools. |
 
 Versions found on Maven Central on 2026-12-12: MCP SDK 2.2.1, H2 2.5.252,
@@ -77,7 +77,7 @@ H2 tables: `node`, `node_prop`, `name` (lookup keys), `section`, `edge`
 (src, dst, predicate, locator, section, header flag), `finding`.
 Traversal (neighbors, transitive closure) runs as breadth-first search over
 indexed `edge` lookups. Aliases and tags keep their order in `node_list`.
-The tables exist twice (schemas `G0`, `G1`): a rebuild fills the inactive one
+In the default mode the tables exist twice (schemas `G0`, `G1`): a rebuild fills the inactive one
 and flips a pointer row in the same commit. Deleting all rows inside one
 transaction instead grew the sample's file past 400 MB in two rebuilds (H2
 keeps deleted rows in its undo log); with the swap, `COMPRESS` and
@@ -95,10 +95,10 @@ indexed in both languages and weighted higher.
 Only the index side splits compounds: a split query word would match every
 page containing one of its parts. Each query word scores by its best field
 (`DisjunctionMaxQuery`, tie breaker 0.1), since title, title_alt and
-title_parts hold the same name. The dictionary and language are stored in
+title_parts hold the same name. In the default mode the dictionary and language are stored in
 the Lucene commit's user data, atomic with the index.
 
-A rebuild fills H2's inactive schema on a connection of its own, so graph queries are not
+A default-mode rebuild fills H2's inactive schema on a connection of its own, so graph queries are not
 blocked, and prepares a Lucene commit beside the served state. Only the swap (pointer flip,
 Lucene commit) takes the write lock; queries hold the read lock. The replaced generation
 stays intact until the next rebuild, so a failed Lucene commit flips the pointer back: any
@@ -107,6 +107,25 @@ failed rebuild keeps the old state in both stores and reports its error in `wiki
 Query limits: at most 2000 characters; a hyphenated word is a phrase per field;
 regular expressions are searched as text; a fuzzy word expands to 10 terms; a query
 over Lucene's 1024 clauses is refused.
+
+## Persistent snapshots
+
+[Snapshot operations](snapshots.md) describes the separate format enabled by `--snapshots`.
+The importer uses a disk inventory and ordered parser futures. It stores raw occurrences per source
+and indexes normalized target spellings in reverse. Declared symmetric predicates retain the
+contributing source alongside their canonical edge. A local change replaces source rows and
+re-resolves sources affected by changed name bindings or types. H2 keeps word frequencies,
+language counts, finding totals and directed pair counts. A changed German dictionary or
+effective language triggers a staged replacement. The dictionary uses sorted fixed-width records
+in a memory-mapped file with its digest recorded in the store metadata.
+
+During an edit Lucene commits first and retains the revision currently selected by H2.
+A private searcher opens that commit. The publication lock drains outstanding read leases,
+then H2 commits the new revision and the searcher and status become visible together.
+Restart selects the commit named by H2. Read connections come from a four-entry pool.
+Relation filters stream source paths into Lucene bit sets before ranking. Deep searches
+use score, path and section order and check the two winning sections per page. SQL scans
+use ordered keys for links and findings.
 
 ## API key
 

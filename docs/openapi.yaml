@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Lexikant read-only wiki
-  version: 1.0.0
+  version: 1.1.0
 servers:
   - url: /api/v1
     description: Replace with the selected wiki's REST base URL (without trailing slash).
@@ -15,6 +15,11 @@ components:
     predicate: {name: predicate, in: query, schema: {type: string}}
     direction: {name: direction, in: query, schema: {type: string, enum: [in, out, both]}}
     limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
+    continuation:
+      name: continuation
+      in: query
+      schema: {type: string}
+      description: Snapshot scan. Send start or the last next_continuation with unchanged filters. Omit cursor. Health requires kind.
     cursor: {name: cursor, in: query, schema: {type: integer, minimum: 0}}
   responses:
     Error:
@@ -53,6 +58,9 @@ paths:
                     predicate: {type: string}
                 limit: {type: integer, minimum: 1, maximum: 50, default: 10}
                 cursor: {type: integer, minimum: 0, maximum: 10000}
+                continuation:
+                  type: string
+                  description: Snapshot scan. Send start or the last next_continuation with unchanged filters. Omit cursor. A stale revision returns 400.
             example: {query: Norm, limit: 3}
       responses:
         '200':
@@ -64,6 +72,7 @@ paths:
                 properties:
                   hits: {type: array, items: {type: object, properties: {path: {type: string}, snippet: {type: string}}}}
                   next_cursor: {type: [integer, 'null']}
+                  next_continuation: {type: [string, 'null']}
         default: {$ref: '#/components/responses/Error'}
   /page:
     get:
@@ -115,6 +124,7 @@ paths:
         - {$ref: '#/components/parameters/predicate'}
         - {$ref: '#/components/parameters/limit'}
         - {$ref: '#/components/parameters/cursor'}
+        - {$ref: '#/components/parameters/continuation'}
       responses:
         '200':
           description: Read typed links and locators
@@ -125,6 +135,7 @@ paths:
                 properties:
                   edges: {type: array, items: {type: object}}
                   next_cursor: {type: [integer, 'null']}
+                  next_continuation: {type: [string, 'null']}
                   total: {type: integer}
         default: {$ref: '#/components/responses/Error'}
   /neighbors:
@@ -155,6 +166,8 @@ paths:
       summary: Resolve a title, alias or stem and inspect ambiguous matches
       parameters:
         - {name: name, in: query, required: true, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500}}
+        - {name: cursor, in: query, schema: {type: string}, description: Continue after a candidate path}
         - {$ref: '#/components/parameters/predicate'}
       responses:
         '200':
@@ -166,6 +179,8 @@ paths:
                 properties:
                   exact: {type: [string, 'null']}
                   candidates: {type: array, items: {type: object}}
+                  candidates_total: {type: integer}
+                  next_cursor: {type: [string, 'null']}
         default: {$ref: '#/components/responses/Error'}
   /props:
     get:
@@ -189,6 +204,7 @@ paths:
       parameters:
         - {name: kind, in: query, schema: {type: string}}
         - {$ref: '#/components/parameters/cursor'}
+        - {$ref: '#/components/parameters/continuation'}
         - {$ref: '#/components/parameters/limit'}
       responses:
         '200':
@@ -198,9 +214,26 @@ paths:
               schema:
                 type: object
                 properties:
-                  status: {type: object}
+                  status:
+                    type: object
+                    properties:
+                      revision: {type: [string, 'null']}
+                      published_at: {type: [string, 'null'], format: date-time}
+                      reconciling: {type: boolean}
+                      last_verified_at: {type: [string, 'null'], format: date-time}
+                      pending_count: {type: integer}
+                      oldest_pending_at: {type: [string, 'null'], format: date-time}
+                      event_sequence: {type: integer}
+                      verified_sequence: {type: integer}
+                      publication_wait_us: {type: integer}
+                      publication_held_us: {type: integer}
+                      fallback_count: {type: integer}
+                      last_fallback_ms: {type: integer}
+                      last_fallback_reason: {type: [string, 'null']}
+                      error: {type: [string, 'null']}
                   findings: {type: array, items: {type: object}}
                   dangling: {type: array, items: {type: object}}
                   orphans: {type: array, items: {type: string}}
                   next_cursor: {type: [integer, 'null']}
+                  next_continuation: {type: [string, 'null']}
         default: {$ref: '#/components/responses/Error'}

@@ -106,16 +106,10 @@ public final class H2Store implements AutoCloseable {
 
     private static final List<String> TABLES = List.of("node", "node_prop", "node_list", "name", "section", "edge", "finding");
 
-    private static final Comparator<Link> LINK_ORDER = Comparator
-            .comparing((Link l) -> l.direction().equals("out") ? 0 : 1)
-            .thenComparing(Link::predicate)
-            .thenComparing(Link::path)
-            .thenComparing(l -> !l.header())
-            .thenComparingInt(Link::section)
-            .thenComparing(Link::locator, Comparator.nullsFirst(Comparator.naturalOrder()));
-
     private static final List<String> GENERATIONS = List.of("G0", "G1");
 
+    private final java.util.concurrent.ArrayBlockingQueue<H2Store> readers =
+            new java.util.concurrent.ArrayBlockingQueue<>(4);
     private final Connection conn;
     private final Connection build;
     private final Object buildLock = new Object();
@@ -128,6 +122,8 @@ public final class H2Store implements AutoCloseable {
     // the generation activate() replaced, kept intact until the next prepare() so revert() can return to it
     private String previous;
     private boolean prepared;
+    private boolean durable;
+    private long remainingChars = Long.MAX_VALUE;
     Runnable duringPrepare = () -> {};
 
     private H2Store(Connection conn, Connection build, Ontology ontology, String active) {
@@ -144,32 +140,56 @@ public final class H2Store implements AutoCloseable {
     }
 
     public static H2Store open(Path dataDir, Ontology ontology) {
+        return open(dataDir, ontology, false);
+    }
+
+    static H2Store open(Path dataDir, Ontology ontology, boolean durable) {
         try {
             Files.createDirectories(dataDir);
             // RETENTION_TIME=0 lets a rebuild reuse the space just freed; it trades crash safety, the store is disposable
-            String url = "jdbc:h2:file:" + dataDir.toAbsolutePath().resolve("graph") + ";COMPRESS=TRUE;RETENTION_TIME=0";
+            String url = "jdbc:h2:file:" + dataDir.toAbsolutePath().resolve("graph") + ";COMPRESS=TRUE"
+                    + (durable ? ";WRITE_DELAY=0;MAX_MEMORY_ROWS=4096;CACHE_SIZE=65536" : ";RETENTION_TIME=0");
+            boolean reopen = durable && Files.isRegularFile(dataDir.resolve("graph.mv.db"));
             Connection c = DriverManager.getConnection(url, "sa", "");
             Connection b = null;
             try (Statement s = c.createStatement()) {
-                for (String g : GENERATIONS) {
+                if (!reopen) for (String g : GENERATIONS) {
                     s.execute("CREATE SCHEMA IF NOT EXISTS " + g);
                     s.execute("SET SCHEMA " + g);
                     for (String ddl : SCHEMA) {
                         s.execute(ddl);
                     }
                 }
-                s.execute("CREATE TABLE IF NOT EXISTS PUBLIC.meta (active VARCHAR)");
+                if (!reopen) s.execute("CREATE TABLE IF NOT EXISTS PUBLIC.meta (active VARCHAR)");
                 String active;
                 try (ResultSet rs = s.executeQuery("SELECT active FROM PUBLIC.meta")) {
                     active = rs.next() ? rs.getString(1) : null;
                 }
+                if (reopen && !GENERATIONS.contains(active)) throw new SQLException("Invalid active schema");
                 if (active == null) {
                     active = GENERATIONS.get(0);
                     s.execute("INSERT INTO PUBLIC.meta VALUES ('" + active + "')");
                 }
                 s.execute("SET SCHEMA " + active);
                 b = DriverManager.getConnection(url, "sa", "");
-                return new H2Store(c, b, ontology, active);
+                H2Store store = new H2Store(c, b, ontology, active);
+                store.durable = durable;
+                if (durable) {
+                    try {
+                        for (int i = 0; i < 4; i++) {
+                            Connection read = DriverManager.getConnection(url, "sa", "");
+                            H2Store reader = new H2Store(read, b, ontology, active);
+                            reader.durable = true;
+                            store.readers.add(reader);
+                            read.setSchema(active);
+                            read.setReadOnly(true);
+                        }
+                    } catch (SQLException e) {
+                        for (H2Store reader : store.readers) reader.conn.close();
+                        throw e;
+                    }
+                }
+                return store;
             } catch (SQLException e) {
                 if (b != null) {
                     b.close();
@@ -182,12 +202,32 @@ public final class H2Store implements AutoCloseable {
         }
     }
 
+    <T> T withReader(java.util.function.Function<H2Store, T> action) {
+        try {
+            H2Store reader = readers.poll(2, java.util.concurrent.TimeUnit.SECONDS);
+            if (reader == null) throw new Tools.Failure("read capacity exhausted");
+            Long previous = ReadBudget.begin();
+            try {
+                reader.remainingChars = 32L << 20;
+                return action.apply(reader);
+            } finally {
+                ReadBudget.end(previous);
+                reader.remainingChars = Long.MAX_VALUE;
+                readers.add(reader);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new Tools.Failure("read interrupted");
+        }
+    }
+
     @Override
     public void close() {
         synchronized (buildLock) {
             synchronized (this) {
                 try {
                     try {
+                        for (H2Store reader : readers) reader.conn.close();
                         build.close();
                     } finally {
                         conn.close();
@@ -286,12 +326,44 @@ public final class H2Store implements AutoCloseable {
         }
     }
 
-    private void insert(Graph graph) throws SQLException {
+    Connection writer() throws SQLException {
+        build.setSchema(active);
+        return build;
+    }
+
+    private static final class Batch {
+        private final PreparedStatement[] statements;
+        private int rows;
+        private long bytes;
+
+        Batch(PreparedStatement... statements) { this.statements = statements; }
+
+        void add(PreparedStatement statement, int chars) throws SQLException {
+            statement.addBatch();
+            rows++;
+            bytes += chars * 2L;
+            if (rows >= 5000 || bytes >= (8L << 20)) flush();
+        }
+
+        void flush() throws SQLException {
+            if (rows == 0) return;
+            for (var statement : statements) {
+                statement.executeBatch();
+                statement.clearBatch();
+            }
+            rows = 0;
+            bytes = 0;
+        }
+    }
+
+    void insert(Graph graph) throws SQLException {
         try (PreparedStatement node = build.prepareStatement("INSERT INTO node VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
              PreparedStatement prop = build.prepareStatement("INSERT INTO node_prop VALUES (?, ?, ?, ?)");
              PreparedStatement list = build.prepareStatement("INSERT INTO node_list VALUES (?, ?, ?, ?)");
-             PreparedStatement name = build.prepareStatement("INSERT INTO name VALUES (?, ?, ?)");
+             PreparedStatement name = build.prepareStatement(durable
+                     ? "INSERT INTO name VALUES (?, ?, ?, ?)" : "INSERT INTO name VALUES (?, ?, ?)");
              PreparedStatement section = build.prepareStatement("INSERT INTO section VALUES (?, ?, ?, ?)")) {
+            Batch batch = new Batch(node, prop, list, name, section);
             for (Node n : graph.nodes()) {
                 String p = n.path();
                 node.setString(1, p);
@@ -302,19 +374,21 @@ public final class H2Store implements AutoCloseable {
                 node.setString(6, n.lang());
                 node.setInt(7, n.content().getBytes(StandardCharsets.UTF_8).length);
                 node.setString(8, n.content());
-                node.addBatch();
+                batch.add(node, n.content().length() + n.summary().length());
                 int ord = 0;
                 for (var e : n.props().entrySet()) {
-                    for (String v : e.getValue()) {
+                    List<String> values = e.getValue();
+                    if (durable && values.isEmpty()) values = java.util.Collections.singletonList(null);
+                    for (String v : values) {
                         prop.setString(1, p);
                         prop.setInt(2, ord++);
                         prop.setString(3, e.getKey());
                         prop.setString(4, v);
-                        prop.addBatch();
+                        batch.add(prop, p.length() + (v == null ? 0 : v.length()));
                     }
                 }
-                addList(list, p, "alias", n.aliases());
-                addList(list, p, "tag", n.tags());
+                addList(batch, list, p, "alias", n.aliases());
+                addList(batch, list, p, "tag", n.tags());
                 Set<List<String>> names = new LinkedHashSet<>();
                 names.add(List.of(p, "path"));
                 if (p.endsWith(".md")) {
@@ -329,7 +403,8 @@ public final class H2Store implements AutoCloseable {
                         name.setString(1, key);
                         name.setString(2, kv.get(1));
                         name.setString(3, p);
-                        name.addBatch();
+                        if (durable) name.setString(4, n.type());
+                        batch.add(name, key.length() + p.length());
                     }
                 }
                 for (Section s : n.sections()) {
@@ -337,16 +412,13 @@ public final class H2Store implements AutoCloseable {
                     section.setInt(2, s.ord());
                     section.setString(3, s.heading());
                     section.setString(4, s.text());
-                    section.addBatch();
+                    batch.add(section, s.text().length() + s.heading().length() + p.length());
                 }
             }
-            node.executeBatch();
-            prop.executeBatch();
-            list.executeBatch();
-            name.executeBatch();
-            section.executeBatch();
+            batch.flush();
         }
         try (PreparedStatement edge = build.prepareStatement("INSERT INTO edge VALUES (?, ?, ?, ?, ?, ?)")) {
+            Batch batch = new Batch(edge);
             for (Edge e : graph.edges()) {
                 edge.setString(1, e.src());
                 edge.setString(2, e.dst());
@@ -358,31 +430,40 @@ public final class H2Store implements AutoCloseable {
                 }
                 edge.setInt(5, e.section());
                 edge.setBoolean(6, e.header());
-                edge.addBatch();
+                batch.add(edge, e.src().length() + e.dst().length() + e.predicate().length()
+                        + (e.locator() == null ? 0 : e.locator().length()));
             }
-            edge.executeBatch();
+            batch.flush();
         }
         try (PreparedStatement finding = build.prepareStatement("INSERT INTO finding VALUES (?, ?, ?, ?)")) {
+            Batch batch = new Batch(finding);
             int ord = 0;
             for (Finding f : graph.findings()) {
                 finding.setInt(1, ord++);
                 finding.setString(2, f.kind());
                 finding.setString(3, f.path());
                 finding.setString(4, f.detail());
-                finding.addBatch();
+                batch.add(finding, f.detail().length() + f.path().length());
             }
-            finding.executeBatch();
+            batch.flush();
         }
     }
 
-    private static void addList(PreparedStatement ps, String path, String kind, List<String> values) throws SQLException {
+    private static void addList(Batch batch, PreparedStatement ps, String path, String kind, List<String> values) throws SQLException {
         for (int i = 0; i < values.size(); i++) {
             ps.setString(1, path);
             ps.setString(2, kind);
             ps.setInt(3, i);
             ps.setString(4, values.get(i));
-            ps.addBatch();
+            batch.add(ps, path.length() + values.get(i).length());
         }
+    }
+
+    private String column(ResultSet rs, int index) throws SQLException {
+        String value = rs.getString(index);
+        if (value != null && (remainingChars -= value.length()) < 0)
+            throw new Tools.Failure("read budget exceeded, reduce limit or narrow filters");
+        return value;
     }
 
     public synchronized Optional<PageView> get(String path) {
@@ -391,13 +472,15 @@ public final class H2Store implements AutoCloseable {
             List<String> tags = new ArrayList<>();
             try (ResultSet rs = query("SELECT kind, v FROM node_list WHERE path = ? ORDER BY kind, ord", path)) {
                 while (rs.next()) {
-                    (rs.getString(1).equals("alias") ? aliases : tags).add(rs.getString(2));
+                    (column(rs, 1).equals("alias") ? aliases : tags).add(column(rs, 2));
                 }
             }
             Map<String, List<String>> props = new LinkedHashMap<>();
             try (ResultSet rs = query("SELECT k, v FROM node_prop WHERE path = ? ORDER BY ord", path)) {
                 while (rs.next()) {
-                    props.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(rs.getString(2));
+                    var values = props.computeIfAbsent(column(rs, 1), k -> new ArrayList<>());
+                    String value = column(rs, 2);
+                    if (value != null) values.add(value);
                 }
             }
             try (ResultSet rs = query(
@@ -405,9 +488,9 @@ public final class H2Store implements AutoCloseable {
                 if (!rs.next()) {
                     return Optional.empty();
                 }
-                return Optional.of(new PageView(path, rs.getString(1), rs.getString(2), rs.getString(3),
-                        rs.getString(4), rs.getString(5), rs.getInt(6), List.copyOf(aliases), List.copyOf(tags),
-                        props, rs.getString(7)));
+                return Optional.of(new PageView(path, column(rs, 1), column(rs, 2), column(rs, 3),
+                        column(rs, 4), column(rs, 5), rs.getInt(6), List.copyOf(aliases), List.copyOf(tags),
+                        props, column(rs, 7)));
             }
         } catch (SQLException e) {
             throw failure(e);
@@ -419,7 +502,8 @@ public final class H2Store implements AutoCloseable {
         String folder = folderPattern(prefix);
         try {
             int total;
-            try (ResultSet rs = query("SELECT COUNT(*) FROM node WHERE path LIKE ? ESCAPE '\\'", folder)) {
+            try (ResultSet rs = folder.equals("%") ? query("SELECT COUNT(*) FROM node")
+                    : query("SELECT COUNT(*) FROM node WHERE path LIKE ? ESCAPE '\\'", folder)) {
                 rs.next();
                 total = rs.getInt(1);
             }
@@ -427,7 +511,7 @@ public final class H2Store implements AutoCloseable {
             try (ResultSet rs = query("SELECT path, bytes, title FROM node WHERE path LIKE ? ESCAPE '\\' AND path > ?"
                     + " ORDER BY path FETCH NEXT ? ROWS ONLY", folder, after == null ? "" : after, Math.max(0, limit))) {
                 while (rs.next()) {
-                    items.add(new Entry(rs.getString(1), rs.getInt(2), rs.getString(3)));
+                    items.add(new Entry(column(rs, 1), rs.getInt(2), column(rs, 3)));
                 }
             }
             return new Listing(total, items);
@@ -453,45 +537,88 @@ public final class H2Store implements AutoCloseable {
         return p.isEmpty() ? "%" : p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%";
     }
 
+    private record Adjacency(String sql, List<Object> args) {}
+
+    private Adjacency adjacency(String path, String direction, String predicate) {
+        String dir = direction == null ? "both" : direction;
+        if (!Set.of("out", "in", "both").contains(dir)) {
+            throw new IllegalArgumentException("direction must be out, in or both: " + direction);
+        }
+        List<String> parts = new ArrayList<>();
+        List<Object> args = new ArrayList<>();
+        for (boolean outgoing : new boolean[]{true, false}) {
+            String natural = outgoing ? "out" : "in";
+            String shown = dir.equals("in") ? "in" : "out";
+            boolean onlySymmetric = !dir.equals("both") && !dir.equals(natural);
+            if (onlySymmetric && symmetric.isEmpty()) continue;
+            String symmetricTest = symmetric.isEmpty() ? "FALSE" : "e.predicate IN ("
+                    + String.join(",", java.util.Collections.nCopies(symmetric.size(), "?")) + ")";
+            String label = "'" + natural + "'";
+            if (!shown.equals(natural)) {
+                label = "CASE WHEN " + symmetricTest + " THEN '" + shown + "' ELSE '" + natural + "' END";
+                args.addAll(symmetric);
+            }
+            String part = "SELECT " + label + " AS direction,e." + (outgoing ? "dst" : "src")
+                    + " AS path,e.predicate,e.locator,e.section,e.header FROM edge e WHERE e."
+                    + (outgoing ? "src" : "dst") + "=?";
+            args.add(path);
+            if (predicate != null) {
+                part += " AND e.predicate=?";
+                args.add(predicate);
+            }
+            if (onlySymmetric) {
+                part += " AND " + symmetricTest;
+                args.addAll(symmetric);
+            }
+            parts.add(part);
+        }
+        return new Adjacency("(" + String.join(" UNION ALL ", parts) + ") a", args);
+    }
+
     public synchronized Links links(String path, String direction, String predicate, int offset, int limit) {
+        return links(path, direction, predicate, offset, limit, null);
+    }
+
+    synchronized Links links(String path, String direction, String predicate, int offset, int limit,
+                             Continuation after) {
+        Adjacency a = adjacency(path, direction, predicate);
         try {
-            List<Link> all = adjacent(path, predicate, direction);
-            all.sort(LINK_ORDER);
-            int from = Math.min(Math.max(0, offset), all.size());
-            int to = Math.min(all.size(), from + Math.max(0, limit));
-            return new Links(all.size(), List.copyOf(all.subList(from, to)));
+            int total;
+            try (ResultSet rs = query("SELECT COUNT(*) FROM " + a.sql(), a.args().toArray())) {
+                rs.next();
+                total = rs.getInt(1);
+            }
+            if (limit == 0) return new Links(total, List.of());
+            if (after != null && after.path() != null) {
+                if (after.predicate() == null || after.direction() == null) throw new Tools.Failure("invalid continuation");
+                String sql = "(SELECT * FROM " + a.sql() + " WHERE (CASE WHEN direction='out' THEN 0 ELSE 1 END,"
+                        + "predicate,path,CASE WHEN header THEN 0 ELSE 1 END,section,locator IS NOT NULL,COALESCE(locator,''))"
+                        + " > (?,?,?,?,?,?,?)) a";
+                a.args().addAll(List.of(after.direction().equals("out") ? 0 : 1, after.predicate(), after.path(),
+                        after.header() ? 0 : 1, after.section(), after.locator() != null,
+                        after.locator() == null ? "" : after.locator()));
+                a = new Adjacency(sql, a.args());
+            }
+            return new Links(total, linksPage(a, false, offset, limit));
         } catch (SQLException e) {
             throw failure(e);
         }
     }
 
-    private List<Link> adjacent(String path, String predicate, String direction) throws SQLException {
-        String dir = direction == null ? "both" : direction;
-        if (!Set.of("out", "in", "both").contains(dir)) {
-            throw new IllegalArgumentException("direction must be out, in or both: " + direction);
-        }
-        String where = predicate == null ? "" : " AND e.predicate = ?";
-        String sql = "SELECT 'out', e.dst, n.title, n.type, e.predicate, e.locator, e.section, e.header"
-                + " FROM edge e JOIN node n ON n.path = e.dst WHERE e.src = ?" + where
-                + " UNION ALL SELECT 'in', e.src, n.title, n.type, e.predicate, e.locator, e.section, e.header"
-                + " FROM edge e JOIN node n ON n.path = e.src WHERE e.dst = ?" + where;
-        Object[] args = predicate == null ? new Object[] {path, path} : new Object[] {path, predicate, path, predicate};
+    private List<Link> linksPage(Adjacency a, boolean walk, int offset, int limit) throws SQLException {
+        String fields = walk ? "DISTINCT a.path,n.title,n.type,a.predicate,a.direction,NULL,0,FALSE"
+                : "a.path,n.title,n.type,a.predicate,a.direction,a.locator,a.section,a.header";
+        String order = walk ? "a.predicate,a.path,a.direction DESC"
+                : "a.direction DESC,a.predicate,a.path,a.header DESC,a.section,a.locator NULLS FIRST";
+        String sql = "SELECT " + fields + " FROM " + a.sql() + " JOIN node n ON n.path=a.path ORDER BY "
+                + order + " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY";
+        List<Object> args = new ArrayList<>(a.args());
+        args.add(Math.max(0, offset));
+        args.add(Math.max(0, limit));
         List<Link> out = new ArrayList<>();
-        try (ResultSet rs = query(sql, args)) {
-            while (rs.next()) {
-                String natural = rs.getString(1);
-                String pred = rs.getString(5);
-                String shown;
-                if (symmetric.contains(pred)) {
-                    shown = dir.equals("in") ? "in" : "out";
-                } else if (dir.equals("both") || dir.equals(natural)) {
-                    shown = natural;
-                } else {
-                    continue;
-                }
-                out.add(new Link(rs.getString(2), rs.getString(3), rs.getString(4), pred, shown, rs.getString(6),
-                        rs.getInt(7), rs.getBoolean(8)));
-            }
+        try (ResultSet rs = query(sql, args.toArray())) {
+            while (rs.next()) out.add(new Link(column(rs, 1), column(rs, 2), column(rs, 3),
+                    column(rs, 4), column(rs, 5), column(rs, 6), rs.getInt(7), rs.getBoolean(8)));
         }
         return out;
     }
@@ -502,7 +629,7 @@ public final class H2Store implements AutoCloseable {
             throw new IllegalArgumentException("a transitive walk needs a predicate");
         }
         int maxDepth = transitive ? Integer.MAX_VALUE : depth >= 2 ? 2 : 1;
-        Comparator<Link> byPredicateAndPath = Comparator.comparing(Link::predicate).thenComparing(Link::path);
+        int budget = 100_000;
         try {
             Set<String> seen = new HashSet<>(Set.of(path));
             Map<String, List<String>> viaOf = new HashMap<>(Map.of(path, List.of()));
@@ -513,8 +640,13 @@ public final class H2Store implements AutoCloseable {
                 List<Neighbor> level = new ArrayList<>();
                 walk:
                 for (String from : frontier) {
-                    List<Link> adj = adjacent(from, predicate, direction);
-                    adj.sort(byPredicateAndPath);
+                    int cap = Math.min(4096, budget);
+                    List<Link> adj = linksPage(adjacency(from, direction, predicate), true, 0, cap + 1);
+                    budget -= Math.min(cap, adj.size());
+                    if (adj.size() > cap) {
+                        capped = true;
+                        adj.removeLast();
+                    }
                     for (Link l : adj) {
                         if (seen.contains(l.path())) {
                             continue;
@@ -532,6 +664,7 @@ public final class H2Store implements AutoCloseable {
                         level.add(new Neighbor(l.path(), l.title(), l.type(), distance, l.predicate(), l.direction(),
                                 List.copyOf(via)));
                     }
+                    if (capped) break;
                 }
                 level.sort(Comparator.comparing(Neighbor::path));
                 result.addAll(level);
@@ -549,55 +682,67 @@ public final class H2Store implements AutoCloseable {
 
     // with a predicate, several candidates narrow by its to types as the graph builder does
     public synchronized Resolved resolve(String name, String predicate) {
-        Predicate p = predicate == null ? null : ontology.predicates().get(predicate);
-        Set<String> toTypes = p == null ? Set.of() : p.to();
-        String n = LinkResolver.normalize(name);
-        try {
-            List<Candidate> byPath = candidates(n, "path");
-            if (!byPath.isEmpty()) {
-                return new Resolved(byPath.get(0).path(), List.of(byPath.get(0)));
-            }
-            for (String key : ontology.linkKeys()) {
-                List<Candidate> hits = candidates(n, key);
-                if (hits.size() == 1) {
-                    return new Resolved(hits.get(0).path(), hits);
-                }
-                if (!hits.isEmpty()) {
-                    Candidate narrowed = LinkResolver.narrow(hits, Candidate::type, toTypes);
-                    return new Resolved(narrowed == null ? null : narrowed.path(), hits, narrowed != null);
-                }
-            }
-            return new Resolved(null, List.of());
-        } catch (SQLException e) {
-            throw failure(e);
-        }
+        return resolvePage(name, predicate, null, Integer.MAX_VALUE).resolution();
     }
 
-    private List<Candidate> candidates(String key, String kind) throws SQLException {
-        List<Candidate> out = new ArrayList<>();
-        try (ResultSet rs = query("SELECT DISTINCT n.path, n.title, n.type FROM name m JOIN node n ON n.path = m.path"
-                + " WHERE m.k = ? AND m.kind = ? ORDER BY n.path", key, kind)) {
-            while (rs.next()) {
-                out.add(new Candidate(rs.getString(1), rs.getString(2), rs.getString(3), kind));
+    record ResolutionPage(Resolved resolution, int total, String next) {}
+
+    // Select the binding across all hits, independently of the requested candidate window.
+    synchronized ResolutionPage resolvePage(String name, String predicate, String after, int limit) {
+        Predicate p = predicate == null ? null : ontology.predicates().get(predicate);
+        Set<String> toTypes = p == null ? Set.of() : p.to();
+        String normalized = LinkResolver.normalize(name);
+        List<String> kinds = new ArrayList<>();
+        kinds.add("path");
+        kinds.addAll(ontology.linkKeys());
+        for (String kind : kinds) {
+            List<Candidate> items = new ArrayList<>();
+            int total = 0;
+            int allowed = 0;
+            String first = null;
+            String narrowed = null;
+            String next = null;
+            try (ResultSet rs = query("SELECT DISTINCT n.path,n.title,n.type FROM name m JOIN node n ON n.path=m.path"
+                    + " WHERE m.k=? AND m.kind=? ORDER BY n.path", normalized, kind)) {
+                while (rs.next()) {
+                    String path = rs.getString(1);
+                    if (++total == 1) first = path;
+                    if (toTypes.contains(rs.getString(3))) {
+                        allowed++;
+                        narrowed = path;
+                    }
+                    if (after == null || path.compareTo(after) > 0) {
+                        if (items.size() < limit) items.add(new Candidate(path, column(rs, 2), column(rs, 3), kind));
+                        else if (!items.isEmpty()) next = items.getLast().path();
+                    }
+                    if (kind.equals("path")) break;
+                }
+            } catch (SQLException e) {
+                throw failure(e);
+            }
+            if (total > 0) {
+                boolean uniqueType = total > 1 && allowed == 1;
+                return new ResolutionPage(new Resolved(total == 1 ? first : uniqueType ? narrowed : null,
+                        items, uniqueType), total, next);
             }
         }
-        return out;
+        return new ResolutionPage(new Resolved(null, List.of()), 0, null);
     }
 
     public synchronized Props props() {
         try {
             Map<String, int[]> counts = new TreeMap<>();
-            try (ResultSet rs = query("SELECT k, COUNT(DISTINCT path), COUNT(DISTINCT v) FROM node_prop GROUP BY k")) {
+            try (ResultSet rs = query("SELECT k, COUNT(DISTINCT path), COUNT(DISTINCT v) FROM node_prop WHERE v IS NOT NULL GROUP BY k")) {
                 while (rs.next()) {
-                    counts.put(rs.getString(1), new int[] {rs.getInt(2), rs.getInt(3)});
+                    counts.put(column(rs, 1), new int[] {rs.getInt(2), rs.getInt(3)});
                 }
             }
             Map<String, Map<String, Integer>> values = new HashMap<>();
-            try (ResultSet rs = query("SELECT k, v, COUNT(DISTINCT path) c FROM node_prop WHERE k IN"
-                    + " (SELECT k FROM node_prop GROUP BY k HAVING COUNT(DISTINCT v) <= ?)"
+            try (ResultSet rs = query("SELECT k, v, COUNT(DISTINCT path) c FROM node_prop WHERE v IS NOT NULL AND k IN"
+                    + " (SELECT k FROM node_prop WHERE v IS NOT NULL GROUP BY k HAVING COUNT(DISTINCT v) <= ?)"
                     + " GROUP BY k, v ORDER BY k, c DESC, v", MAX_VALUES)) {
                 while (rs.next()) {
-                    values.computeIfAbsent(rs.getString(1), k -> new LinkedHashMap<>()).put(rs.getString(2), rs.getInt(3));
+                    values.computeIfAbsent(column(rs, 1), k -> new LinkedHashMap<>()).put(column(rs, 2), rs.getInt(3));
                 }
             }
             List<KeyUse> keys = new ArrayList<>();
@@ -605,7 +750,7 @@ public final class H2Store implements AutoCloseable {
             List<PredicateUse> predicates = new ArrayList<>();
             try (ResultSet rs = query("SELECT predicate, COUNT(*) FROM edge GROUP BY predicate ORDER BY predicate")) {
                 while (rs.next()) {
-                    String p = rs.getString(1);
+                    String p = column(rs, 1);
                     predicates.add(new PredicateUse(p, rs.getInt(2),
                             ontology.predicates().containsKey(p) || p.equals(ontology.plainLink())));
                 }
@@ -628,20 +773,23 @@ public final class H2Store implements AutoCloseable {
     public synchronized List<FindingGroup> findings(String kind, int offset, int limit) {
         try {
             Map<String, Integer> totals = new LinkedHashMap<>();
-            try (ResultSet rs = kind == null
-                    ? query("SELECT kind, COUNT(*) FROM finding GROUP BY kind ORDER BY kind")
-                    : query("SELECT kind, COUNT(*) FROM finding WHERE kind = ? GROUP BY kind", kind)) {
+            String all = durable ? "SELECT kind,n FROM finding_counts WHERE n>0 ORDER BY kind"
+                    : "SELECT kind,COUNT(*) FROM finding GROUP BY kind ORDER BY kind";
+            String one = durable ? "SELECT kind,n FROM finding_counts WHERE kind=? AND n>0"
+                    : "SELECT kind,COUNT(*) FROM finding WHERE kind=? GROUP BY kind";
+            try (ResultSet rs = kind == null ? query(all) : query(one, kind)) {
                 while (rs.next()) {
-                    totals.put(rs.getString(1), rs.getInt(2));
+                    totals.put(column(rs, 1), rs.getInt(2));
                 }
             }
             List<FindingGroup> out = new ArrayList<>();
             for (var t : totals.entrySet()) {
                 List<FindingItem> items = new ArrayList<>();
-                try (ResultSet rs = query("SELECT path, detail FROM finding WHERE kind = ? ORDER BY ord"
+                String order = durable ? "path,ord" : "ord";
+                try (ResultSet rs = query("SELECT path, detail FROM finding WHERE kind = ? ORDER BY " + order
                         + " OFFSET ? ROWS FETCH NEXT ? ROWS ONLY", t.getKey(), Math.max(0, offset), Math.max(0, limit))) {
                     while (rs.next()) {
-                        items.add(new FindingItem(rs.getString(1), rs.getString(2)));
+                        items.add(new FindingItem(column(rs, 1), column(rs, 2)));
                     }
                 }
                 out.add(new FindingGroup(t.getKey(), t.getValue(), items));
@@ -652,12 +800,93 @@ public final class H2Store implements AutoCloseable {
         }
     }
 
+    synchronized void sources(String targetPath, String predicate, java.util.function.Consumer<String> visitor)
+            throws SQLException {
+        Adjacency a = adjacency(targetPath, "in", predicate);
+        try (ResultSet rs = query("SELECT DISTINCT path FROM " + a.sql(), a.args().toArray())) {
+            while (rs.next()) {
+                ReadBudget.remaining();
+                visitor.accept(rs.getString(1));
+            }
+        }
+    }
+
+    record Dangling(String name, int count, List<String> examples) {}
+    record DanglingPage(int total, List<Dangling> items) {}
+
+    record FindingSlice(List<FindingGroup> groups, String next) {}
+
+    synchronized FindingSlice slice(String kind, int offset, int limit, Continuation after) {
+        if (after == null) return new FindingSlice(findings(kind, offset, limit), null);
+        try {
+            int total;
+            try (ResultSet rs = query("SELECT n FROM finding_counts WHERE kind=?", kind)) {
+                if (!rs.next() || rs.getInt(1) == 0) return new FindingSlice(List.of(), null);
+                total = rs.getInt(1);
+            }
+            List<FindingItem> items = new ArrayList<>();
+            String next = null;
+            try (ResultSet rs = query("SELECT path,detail,ord FROM finding WHERE kind=? AND (path,ord)>(?,?)"
+                    + " ORDER BY path,ord LIMIT ?", kind, after.path() == null ? "" : after.path(),
+                    after.section(), limit + 1)) {
+                int ordinal = 0;
+                while (rs.next()) {
+                    if (items.size() == limit) {
+                        next = after.after(items.getLast().path(), ordinal);
+                        break;
+                    }
+                    items.add(new FindingItem(column(rs, 1), column(rs, 2)));
+                    ordinal = rs.getInt(3);
+                }
+            }
+            return new FindingSlice(List.of(new FindingGroup(kind, total, items)), next);
+        } catch (SQLException e) {
+            throw failure(e);
+        }
+    }
+
+    synchronized DanglingPage dangling(int offset, int limit, Continuation after) {
+        String name = "CASE WHEN LOCATE(' -> ',detail)=0 THEN detail ELSE SUBSTRING(detail,LOCATE(' -> ',detail)+4) END";
+        String from = " FROM finding WHERE kind='dangling_link'";
+        if (durable) {
+            name = "target";
+            from = " FROM dangling_source WHERE TRUE";
+        }
+        try {
+            int total;
+            try (ResultSet rs = query(durable ? "SELECT COUNT(*) FROM dangling_counts"
+                    : "SELECT COUNT(DISTINCT " + name + ")" + from)) {
+                rs.next();
+                total = rs.getInt(1);
+            }
+            List<Dangling> items = new ArrayList<>();
+            String group = durable ? "SELECT target,n FROM dangling_counts"
+                    : "SELECT " + name + " AS target,COUNT(DISTINCT path) AS n" + from + " GROUP BY target";
+            String sql = "SELECT target,n FROM (" + group + ") WHERE n<? OR (n=? AND target>?)"
+                    + " ORDER BY n DESC,target OFFSET ? ROWS FETCH NEXT ? ROWS ONLY";
+            int n = after == null || after.path() == null ? Integer.MAX_VALUE : after.section();
+            try (ResultSet groups = query(sql, n, n, after == null ? null : after.path(),
+                    offset, after == null ? limit : limit + 1)) {
+                while (groups.next()) {
+                    String target = groups.getString(1);
+                    List<String> examples = new ArrayList<>();
+                    try (ResultSet rs = query("SELECT DISTINCT path" + from + " AND " + name
+                            + "=? ORDER BY path LIMIT ?", target, limit)) {
+                        while (rs.next()) examples.add(column(rs, 1));
+                    }
+                    items.add(new Dangling(target, groups.getInt(2), examples));
+                }
+            }
+            return new DanglingPage(total, items);
+        } catch (SQLException e) {
+            throw failure(e);
+        }
+    }
+
     public synchronized Set<String> sourcesLinkingTo(String targetPath, String predicate) {
         try {
             Set<String> out = new LinkedHashSet<>();
-            for (Link l : adjacent(targetPath, predicate, "in")) {
-                out.add(l.path());
-            }
+            sources(targetPath, predicate, out::add);
             return out;
         } catch (SQLException e) {
             throw failure(e);
@@ -677,7 +906,7 @@ public final class H2Store implements AutoCloseable {
             Map<String, Integer> types = new TreeMap<>();
             try (ResultSet rs = query("SELECT type, COUNT(*) FROM node GROUP BY type")) {
                 while (rs.next()) {
-                    types.put(rs.getString(1), rs.getInt(2));
+                    types.put(column(rs, 1), rs.getInt(2));
                 }
             }
             return new Stats(counts[0], counts[1], counts[2], types);
@@ -688,11 +917,13 @@ public final class H2Store implements AutoCloseable {
 
     // the statement closes with its result set
     private ResultSet query(String sql, Object... args) throws SQLException {
+        int timeout = ReadBudget.seconds();
         PreparedStatement ps = conn.prepareStatement(sql);
         try {
             for (int i = 0; i < args.length; i++) {
                 ps.setObject(i + 1, args[i]);
             }
+            ps.setQueryTimeout(timeout);
             ps.closeOnCompletion();
             return ps.executeQuery();
         } catch (SQLException e) {

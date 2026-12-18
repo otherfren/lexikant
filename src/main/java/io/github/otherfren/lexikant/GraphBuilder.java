@@ -65,6 +65,44 @@ public final class GraphBuilder {
         return new Graph(List.copyOf(nodes.values()), List.copyOf(edges.values()), List.copyOf(findings));
     }
 
+    record Reference(String predicate, String target, String trailing, int section, boolean header) {}
+    record Parsed(Node node, List<Reference> references, List<Finding> findings) {}
+    record Target(String path, String type, boolean matched) {}
+
+    interface Lookup {
+        Target find(String key, Set<String> allowed);
+    }
+
+    static Parsed parse(Page page, Ontology ontology) {
+        GraphBuilder builder = new GraphBuilder(ontology);
+        Map<String, List<String>> headers = new LinkedHashMap<>();
+        Node node = builder.node(page, headers);
+        page.problems().forEach(problem -> builder.finding(problem, page.path(), ""));
+        builder.checkSchema(node, page.frontMatter());
+        List<Reference> refs = new ArrayList<>();
+        headers.forEach((key, names) -> names.forEach(name -> refs.add(new Reference(key, name, null, -1, true))));
+        for (Link link : page.links()) {
+            String predicate = link.predicate() == null ? ontology.plainLink() : link.predicate();
+            if (link.predicate() != null && !ontology.predicates().containsKey(predicate)) {
+                builder.finding("undeclared_predicate", page.path(), predicate);
+            }
+            refs.add(new Reference(predicate, link.target(), link.trailing(), link.section(), false));
+        }
+        return new Parsed(node, refs, List.copyOf(builder.findings));
+    }
+
+    static Graph resolved(Ontology ontology, String path, String type, List<Reference> refs, Lookup lookup) {
+        GraphBuilder builder = new GraphBuilder(ontology);
+        builder.resolve(path, type, refs, lookup);
+        return new Graph(List.of(), List.copyOf(builder.edges.values()), List.copyOf(builder.findings));
+    }
+
+    private void resolve(String path, String type, List<Reference> refs, Lookup lookup) {
+        for (Reference r : refs) {
+            link(path, type, r.predicate(), r.target(), r.trailing(), r.section(), r.header(), lookup);
+        }
+    }
+
     private Node node(Page p, Map<String, List<String>> headerLinks) {
         Map<String, Object> fm = p.frontMatter();
         Map<String, List<String>> props = new LinkedHashMap<>();
@@ -116,38 +154,44 @@ public final class GraphBuilder {
         }
     }
 
-    private void link(Node src, String predicate, String target, String trailing, int section, boolean header) {
+    private void link(Node node, String predicate, String target, String trailing, int section, boolean header) {
+        link(node.path(), node.type(), predicate, target, trailing, section, header, (name, types) -> {
+            Resolution r = resolver.resolve(name, types);
+            return new Target(r.path(), r.path() == null ? null : nodes.get(r.path()).type(), !r.candidates().isEmpty());
+        });
+    }
+
+    private void link(String path, String type, String predicate, String target, String trailing, int section, boolean header, Lookup lookup) {
         Predicate p = ontology.predicates().get(predicate);
         if (p != null && p.navigation()) {
             return;
         }
-        Resolution r = resolver.resolve(target, p == null ? Set.of() : p.to());
+        Target r = lookup.find(target, p == null ? Set.of() : p.to());
         if (r.path() == null) {
-            finding(r.candidates().isEmpty() ? "dangling_link" : "ambiguous_link", src.path(), predicate + " -> " + target);
+            finding(!r.matched() ? "dangling_link" : "ambiguous_link", path, predicate + " -> " + target);
             return;
         }
-        if (r.path().equals(src.path())) {
+        if (r.path().equals(path)) {
             return;
         }
-        Node dst = nodes.get(r.path());
         if (p != null) {
-            String detail = predicate + " -> " + target + " (" + src.type() + " -> " + dst.type() + ")";
-            if (!p.from().isEmpty() && !p.from().contains(src.type())) {
-                finding("from_violation", src.path(), detail);
+            String detail = predicate + " -> " + target + " (" + type + " -> " + r.type() + ")";
+            if (!p.from().isEmpty() && !p.from().contains(type)) {
+                finding("from_violation", path, detail);
             }
-            if (!p.to().isEmpty() && !p.to().contains(dst.type())) {
-                finding("to_violation", src.path(), detail);
+            if (!p.to().isEmpty() && !p.to().contains(r.type())) {
+                finding("to_violation", path, detail);
             }
-            if (p.sameType() && !src.type().equals(dst.type())) {
-                finding("same_type_violation", src.path(), detail);
+            if (p.sameType() && !type.equals(r.type())) {
+                finding("same_type_violation", path, detail);
             }
         }
         String locator = p != null && p.locator() ? trailing : null;
-        String a = src.path();
-        String b = dst.path();
+        String a = path;
+        String b = r.path();
         if (p != null && p.symmetric() && a.compareTo(b) > 0) {
-            a = dst.path();
-            b = src.path();
+            a = r.path();
+            b = path;
         }
         edges.putIfAbsent(new EdgeKey(a, b, predicate, header, locator), new Edge(a, b, predicate, locator, section, header));
     }

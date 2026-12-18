@@ -21,6 +21,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -44,6 +46,9 @@ public final class WikiWatcher implements AutoCloseable {
     private final Path ontologyFile;
     private final BooleanSupplier reloadOntology;
     private WatchKey ontologyKey;
+    private final Set<String> dirty = new HashSet<>();
+    private boolean reconcile;
+    private Consumer<Set<String>> changes;
     private boolean wikiChanged;
     private boolean ontologyChanged;
 
@@ -86,6 +91,11 @@ public final class WikiWatcher implements AutoCloseable {
             LOG.error("event=watcher_died error=\"{}\"", Engine.oneLine(e));
             onProblem.accept("watcher stopped: " + Engine.oneLine(e));
         });
+    }
+
+    WikiWatcher changes(Consumer<Set<String>> consumer) {
+        changes = consumer;
+        return this;
     }
 
     public void start() {
@@ -160,13 +170,15 @@ public final class WikiWatcher implements AutoCloseable {
     private void loop() {
         boolean pending = false;
         long lastEvent = 0;
+        long deadline = 0;
         try {
             while (true) {
                 WatchKey key;
                 if (!pending) {
                     key = service.take();
                 } else {
-                    long wait = lastEvent + debounceNanos - System.nanoTime();
+                    long quiet = lastEvent + debounceNanos;
+                    long wait = (changes == null ? quiet : Math.min(deadline, quiet)) - System.nanoTime();
                     key = wait > 0 ? service.poll(wait, TimeUnit.NANOSECONDS) : null;
                     if (key == null) {
                         pending = false;
@@ -175,6 +187,7 @@ public final class WikiWatcher implements AutoCloseable {
                     }
                 }
                 if (handle(key)) {
+                    if (!pending) deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
                     pending = true;
                     lastEvent = System.nanoTime();
                 }
@@ -193,6 +206,7 @@ public final class WikiWatcher implements AutoCloseable {
         boolean relevant = false;
         for (WatchEvent<?> event : key.pollEvents()) {
             if (event.kind() == OVERFLOW) {
+                reconcile = true;
                 rescan();
                 wikiChanged = true;
                 ontologyChanged = ontologyFile != null;
@@ -212,16 +226,26 @@ public final class WikiWatcher implements AutoCloseable {
                 continue;
             }
             if (event.kind() == ENTRY_CREATE && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                reconcile = true;
                 registerTree(p);
                 wikiChanged = true;
                 relevant = true;
             } else if (p.getFileName().toString().endsWith(".md") || dirs.containsValue(p)) {
+                if (changes != null && !reconcile) {
+                    if (dirty.size() >= 10000 || dirs.containsValue(p)) reconcile = true;
+                    else dirty.add(root.relativize(p).toString().replace(p.getFileSystem().getSeparator(), "/"));
+                }
                 wikiChanged = true;
                 relevant = true;
             }
         }
         if (!key.reset()) {
             dirs.remove(key);
+            if (inWiki && changes != null) {
+                reconcile = true;
+                wikiChanged = true;
+                relevant = true;
+            }
             if (root.equals(dir)) {
                 LOG.error("event=watch_lost path={}", root);
                 onProblem.accept("wiki directory gone");
@@ -248,9 +272,13 @@ public final class WikiWatcher implements AutoCloseable {
         try {
             boolean reloaded = ontology && reloadOntology.getAsBoolean();
             if (reloaded || wiki) {
-                action.run();
+                if (changes == null) action.run();
+                else changes.accept(reconcile || reloaded ? null : Set.copyOf(dirty));
             }
+            dirty.clear();
+            reconcile = false;
         } catch (RuntimeException e) {
+            reconcile = true;
             LOG.error("event=rebuild_failed error=\"{}\"", Engine.oneLine(e));
         }
     }

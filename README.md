@@ -2,7 +2,7 @@
 
 lexikant serves one Markdown wiki over MCP and REST on one HTTP port, read-only: pages, typed links, ontology findings and BM25 full-text search.
 
-The [scaling plan](docs/scaling-plan.md) describes proposed changes and qualification tests for wikis up to 10 GB.
+The opt-in [snapshot importer](docs/snapshots.md) supports incremental updates. See the [measurements](docs/scaling-benchmark.md) and [qualification plan](docs/scaling-plan.md) for the 10 GB target.
 
 ## Build
 
@@ -17,7 +17,7 @@ The jar is `target/lexikant.jar`.
 ## Start
 
 ```
-java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--key-file FILE] [--lang de|en] [--accept-baseline]
+java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR] [--data DIR] [--log DIR] [--key-file FILE] [--lang de|en] [--accept-baseline] [--snapshots [--strict]]
 ```
 
 | Parameter | Default | Meaning |
@@ -30,9 +30,19 @@ java -jar target/lexikant.jar <wiki-dir> --ontology FILE [--port N] [--bind ADDR
 | `--log DIR` | `<wiki-dir>.lexikant.log` | logs and persistent monitoring state, one directory per wiki |
 | `--key-file FILE` | `<wiki-dir>.lexikant.key` | API key, generated with mode `600` if missing |
 | `--lang de\|en` | the pages' most frequent `lang` | search language |
+| `--snapshots` | off | staged imports, persistent snapshots and incremental updates |
+| `--strict` | off | with snapshots, verify source files before listening |
 | `--accept-baseline` | off | accept the first successful build as the new ontology reference |
 
-The data directory is disposable: every start rebuilds it, and it can be deleted while lexikant is stopped. Changed files in the wiki are picked up without a restart.
+The default mode rebuilds the graph and index on startup and after changes. To try snapshots, choose a **separate data directory outside the wiki**. Keep the original data directory available for rollback.
+
+```sh
+java -Xmx4g -jar target/lexikant.jar ./wiki --ontology ./wiki/ontology.yaml --snapshots --data ./wiki.snapshots
+```
+
+One synthetic 5 GB development trial imported 1 million pages and 25 million edges in 29 min 33 s with a 4 GiB heap limit on a shared Linux host (i9-14900K, eight available processors, about 25 GiB RAM). This used an intermediate snapshot format. [Measurements and limitations](docs/scaling-benchmark.md#development-results-on-18-december-2026) describe the outstanding 5 GB and 10 GB qualification runs.
+
+On restart a compatible snapshot can serve during reconciliation. Health reports the revision and the last complete verification time. See [snapshot operations](docs/snapshots.md) for recovery, limits and rollback. Run `scripts/qualify-scaling smoke target/scaling-smoke` on Linux after building to exercise import, restart and service checks in a fresh directory. See the [capacity procedure](docs/scaling-benchmark.md#automated-checks) for the full series.
 
 The access log gets one `key=value` line per request: time, IP, `User-Agent`, client name, tool, arguments, result size, duration, status and error. It contains the search queries. Five files of 10 MB rotate, so it stays under 50 MB; follow it with `tail -F <log-dir>/access.0.log`.
 
@@ -60,7 +70,7 @@ Statistics omit client identities, keys and search strings.
 
 `statistics.state` checkpoints open windows and pending summaries every minute
 and on orderly shutdown. A crash can lose activity since the last successful save.
-Write failures are logged and retried. State files are outside log rotation.
+High-cardinality windows spill sorted page counts to `statistics-*.counts` next to the checkpoint. Preserve those files with the state. If storage fails, `missing_page_counts` reports views omitted from page counts. State files are outside log rotation.
 
 ### Ontology diagnostics
 
@@ -95,6 +105,16 @@ Search uses POST with JSON. Use GET for `page`, `pages`, `links`, `neighbors`,
 with the same filters. During the initial build `health` is available and
 other queries return 503. Requests with an Origin header are refused.
 The request body limit is 1 MiB. Responses are JSON.
+
+In snapshot mode, send `"continuation":"start"` for deep search, links or single-kind health scans. Pass `next_continuation` back as `continuation` with the same filters until it is null. A revision change returns a stale continuation error. Restart the scan from the beginning. Keep `cursor` and `continuation` separate. The same arguments work over MCP.
+
+```sh
+curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"query":"Norm","limit":10,"continuation":"start"}' "$BASE/search"
+curl -H "Authorization: Bearer $KEY" "$BASE/health?kind=orphan&continuation=start"
+```
+
+Snapshot resolution returns up to 500 candidates at a time. Follow `next_cursor` by path. The exact binding and type narrowing always consider all candidates.
 
 ## Connect with MCP
 

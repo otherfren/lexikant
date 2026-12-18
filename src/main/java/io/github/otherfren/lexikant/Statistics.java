@@ -11,7 +11,6 @@ import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,11 +52,13 @@ final class Statistics implements AutoCloseable {
     static final class Bucket {
         public Window window;
         public long requests, restRequests, views, searches, empty, errors, unauthorized, totalMs, maxMs, bytes;
+        public List<PageCounts.Run> runs = new ArrayList<>();
+        public long missingPageCounts;
         public Map<String, Long> tools = new HashMap<>(), routes = new HashMap<>(), pages = new HashMap<>();
         // Exact milliseconds through 1000, then power-of-two upper bounds.
         public long[] histogram = new long[1065];
 
-        void add(Event e) {
+        void add(Event e, Path dir, List<PageCounts.Run> obsolete) {
             requests++;
             if (e.rest) restRequests++;
             if (e.operation != null) (e.rest ? routes : tools).merge(e.operation, 1L, Long::sum);
@@ -65,7 +66,18 @@ final class Statistics implements AutoCloseable {
             if (e.unauthorized) unauthorized++;
             if (!e.error && e.page != null) {
                 views++;
-                pages.merge(e.page, 1L, Long::sum);
+                if (pages.size() >= PageCounts.LIMIT && !pages.containsKey(e.page)) {
+                    try {
+                        var next = PageCounts.spill(dir, runs, pages);
+                        for (var run : runs) if (!next.contains(run)) obsolete.add(run);
+                        runs = next;
+                        pages.clear();
+                    } catch (IOException failure) {
+                        if (missingPageCounts == 0) LOG.warn("event=statistics_spill_failed");
+                        missingPageCounts++;
+                    }
+                }
+                if (pages.size() < PageCounts.LIMIT || pages.containsKey(e.page)) pages.merge(e.page, 1L, Long::sum);
             }
             if (!e.error && e.search) {
                 searches++;
@@ -86,7 +98,7 @@ final class Statistics implements AutoCloseable {
             return maxMs;
         }
 
-        Map<String, Object> summary() {
+        Map<String, Object> summary(Path dir) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("period", window.period);
             m.put("start", window.start);
@@ -95,7 +107,15 @@ final class Statistics implements AutoCloseable {
             m.put("rest_requests", restRequests);
             m.put("mcp_requests", requests - restRequests);
             m.put("views", views);
-            m.put("unique_pages", pages.size());
+            try {
+                var counts = PageCounts.summarize(dir, runs, pages);
+                m.put("unique_pages", counts.unique());
+                m.put("top_pages", counts.top());
+                if (missingPageCounts > 0) m.put("missing_page_counts", missingPageCounts);
+            } catch (IOException e) {
+                LOG.warn("event=statistics_counts_unavailable");
+                m.put("missing_page_counts", views);
+            }
             m.put("searches", searches);
             m.put("searches_without_results", empty);
             m.put("errors", errors);
@@ -107,16 +127,13 @@ final class Statistics implements AutoCloseable {
             m.put("tool_calls", tools.values().stream().mapToLong(Long::longValue).sum());
             m.put("tools", tools);
             m.put("rest_routes", routes);
-            m.put("top_pages", pages.entrySet().stream()
-                    .sorted(Map.Entry.<String, Long>comparingByValue(Comparator.reverseOrder())
-                            .thenComparing(Map.Entry.comparingByKey()))
-                    .limit(20).map(e -> Map.of("path", e.getKey(), "views", e.getValue())).toList());
             return m;
         }
     }
 
     record State(Map<String, Bucket> active, List<Map<String, Object>> pending) {}
     private final Path stateFile;
+    private final List<PageCounts.Run> obsolete = new ArrayList<>();
     private final Clock clock;
     private final RollingLog output;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
@@ -145,7 +162,7 @@ final class Statistics implements AutoCloseable {
                 State s = JSON.readValue(Files.readAllBytes(stateFile), State.class);
                 for (Bucket b : s.active.values()) {
                     if (b.window == null || b.histogram.length != 1065) throw new IOException("invalid bucket");
-                    b.summary();
+                    b.summary(stateFile.getParent());
                 }
                 for (var row : s.pending) {
                     if (!(row.get("start") instanceof String) || !(row.get("end") instanceof String)
@@ -165,7 +182,10 @@ final class Statistics implements AutoCloseable {
             Window w = Window.at(p, now);
             Bucket b = state.active.get(p);
             if (b != null && w.equals(b.window)) continue;
-            if (b != null) state.pending.add(b.summary());
+            if (b != null) {
+                state.pending.add(b.summary(stateFile.getParent()));
+                obsolete.addAll(b.runs);
+            }
             Bucket next = new Bucket();
             next.window = w;
             state.active.put(p, next);
@@ -175,7 +195,7 @@ final class Statistics implements AutoCloseable {
     synchronized void record(Event event) {
         if (closed) return;
         advance();
-        state.active.values().forEach(b -> b.add(event));
+        state.active.values().forEach(b -> b.add(event, stateFile.getParent(), obsolete));
     }
 
     // Persist the queue before appending. A crash between append and acknowledgement
@@ -185,6 +205,8 @@ final class Statistics implements AutoCloseable {
         try {
             advance();
             StateFile.save(stateFile, state);
+            for (var run : obsolete) Files.deleteIfExists(run.path(stateFile.getParent()));
+            obsolete.clear();
             if (!Files.exists(output.file(0))) Files.createFile(output.file(0));
             if (state.pending.isEmpty()) return;
             if (recover) reconcile();

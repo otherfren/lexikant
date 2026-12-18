@@ -51,6 +51,7 @@ public final class PageParser {
             problems.add("no_front_matter");
         } else {
             List<String> block = lines.subList(1, close);
+            long started = ImportTiming.start();
             try {
                 Object root = yaml().load(String.join("\n", block));
                 if (root instanceof Map<?, ?> m) {
@@ -63,6 +64,8 @@ public final class PageParser {
                 problems.add("bad_front_matter");
                 fm.clear();
                 fm.putAll(lineBased(block));
+            } finally {
+                ImportTiming.YAML.finish(started);
             }
             bodyStart = close + 1;
         }

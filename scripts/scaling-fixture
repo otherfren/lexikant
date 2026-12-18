@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Generate a deterministic synthetic wiki without holding the graph in memory."""
+import argparse
+import json
+import random
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path)
+parser.add_argument("--pages", type=int, default=6000)
+parser.add_argument("--bytes", type=int, default=30_000_000)
+parser.add_argument("--links", type=int, default=25, help="distinct outgoing edges per page")
+parser.add_argument("--sections", type=int, default=4, help="sections per page")
+parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--language", choices=["de", "en"], default="en")
+args = parser.parse_args()
+root = args.directory
+n = args.pages
+if not 2 <= args.links <= n - 3 or args.sections < 1 or args.bytes < n:
+    parser.error("require 2 <= links <= pages - 3, positive sections and at least one byte per page")
+# Compensate for the two isolated pages where enough distinct targets exist.
+bonus = min(n - 2, 2 * (args.links - 1)) if n > args.links + 3 else 0
+rng = random.Random(args.seed)
+names = ["Αθηνά", "أثينا", "אתנה", "東京", "Athéna", "Athena"]
+words = ["history", "city", "Athena", "temple", "freedom", "Eigentum", "Freiheit",
+         "source", "Athens", "island", "tradition", "myth", "language", "text", "ancient"]
+
+
+def path(i):
+    return f"p{i // 1000}/page{i}"
+
+
+def page(i):
+    # A directed chain, a hub and random shortcuts. The last two pages form a separate pair.
+    isolated = i >= n - 2
+    targets = {n - 1 if i == n - 2 else n - 2} if isolated else {(i + 1) % (n - 2)}
+    if not isolated:
+        if i:
+            targets.add(0)
+        while len(targets) < args.links + int(i < bonus):
+            target = rng.randrange(n - 2)
+            if target != i:
+                targets.add(target)
+    title = "Duplicate" if i in (2, 3) else f"Entity {i}"
+    alias = "Athena" if i < 2 else f"{names[i % len(names)]} {i}"
+    kind = "person" if i % 2 else "concept"
+    header = (f"---\ntype: {kind}\ntitle: {title}\naliases: [{alias}]\nlang: {args.language}\n---\n")
+    body = " ".join(f"[[{path(t)}]]" for t in sorted(targets))
+    if i % 100 == 0:
+        body += " [[Missing]] [[Athena]]"
+    sections = [f"## {j}\n{names[(i + j) % len(names)]} {i} " for j in range(args.sections)]
+    sections[0] += body + " "
+    size = args.bytes // n + int(i < args.bytes % n)
+    extra = size - len((header + "\n".join(sections)).encode())
+    if extra < 0:
+        parser.error(f"byte budget too small for page {i}")
+    for j in range(args.sections):
+        length = extra // args.sections + int(j < extra % args.sections)
+        text = " ".join(rng.choices(words, k=length // 5 + 2))
+        sections[j] += text[:length].ljust(length)
+    return (header + "\n".join(sections)).encode()
+
+
+root.mkdir()
+(root / "ontology.yaml").write_text(
+    "version: 1\nrequired: [type, title, aliases, lang]\ntypes: {concept: {}, person: {}}\npredicates: {related: {same_type: true}}\n"
+    "plain_link: links_to\nlink_keys: [title, alias, stem]\n", encoding="utf-8")
+for i in range(n):
+    dest = root / (path(i) + ".md")
+    if i % 1000 == 0:
+        dest.parent.mkdir()
+    dest.write_bytes(page(i))
+metadata = {k: v for k, v in vars(args).items() if k != "directory"}
+metadata.update(edges=(n - 2) * args.links + 2 + bonus, sections=n * args.sections)
+(root / ".lexikant-fixture.json").write_text(json.dumps(metadata) + "\n", encoding="utf-8")

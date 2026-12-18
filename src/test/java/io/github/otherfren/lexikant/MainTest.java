@@ -39,6 +39,16 @@ class MainTest {
     }
 
     @Test
+    void snapshotsRequireSeparateStorageAndStrictModeIsExplicit() {
+        Main.Config c = Main.parse(new String[]{wiki.toString(), "--ontology", ONTOLOGY, "--snapshots", "--strict"});
+        assertThat(c.snapshots()).isTrue();
+        assertThat(c.strict()).isTrue();
+        refused("--snapshots", wiki.toString(), "--ontology", ONTOLOGY, "--strict");
+        refused("outside", wiki.toString(), "--ontology", ONTOLOGY, "--snapshots", "--data", wiki.resolve("bad").toString());
+        assertThat(wiki.resolve("bad")).doesNotExist();
+    }
+
+    @Test
     void defaults() {
         Main.Config c = Main.parse(new String[] {wiki.toString(), "--ontology", ONTOLOGY});
         assertThat(c.wikiDir()).isEqualTo(wiki.toAbsolutePath().normalize());

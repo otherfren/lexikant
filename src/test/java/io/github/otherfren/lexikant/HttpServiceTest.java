@@ -512,6 +512,34 @@ class HttpServiceTest {
     }
 
     @Test
+    void snapshotContinuationCrossesTransportsAndExpiresOnEdit() throws Exception {
+        http.close();
+        engine.close();
+        Path wiki = tmp.resolve("wiki");
+        for (String file : List.of("one.md", "two.md")) Files.writeString(wiki.resolve(file), "specialkeyword");
+        engine = Engine.openSnapshots(wiki, OntologyTest.fixture(), tmp.resolve("snapshots"), "en");
+        assertThat(engine.rebuild()).isTrue();
+        http = HttpService.start("127.0.0.1", 0, new Tools(engine), log, apiKey);
+        var args = new java.util.HashMap<String, Object>(Map.of(
+                "query", "specialkeyword", "limit", 1, "continuation", "start"));
+        var result = rest("search", StateFile.JSON.writeValueAsString(args), Map.of());
+        assertThat(result.statusCode()).isEqualTo(200);
+        var first = StateFile.JSON.readValue(result.body(), Map.class);
+        assertThat(first.get("next_continuation")).isInstanceOf(String.class);
+        args.put("continuation", first.get("next_continuation"));
+        try (var mcp = client()) {
+            mcp.initialize();
+            var next = json(mcp.callTool(CallToolRequest.builder("wiki_search").arguments(args).build()));
+            assertThat((List<?>) next.get("hits")).hasSize(1).isNotEqualTo(first.get("hits"));
+        }
+        Files.delete(wiki.resolve("two.md"));
+        assertThat(engine.change(java.util.Set.of("two.md"))).isTrue();
+        var stale = rest("search", StateFile.JSON.writeValueAsString(args), Map.of());
+        assertThat(stale.statusCode()).isEqualTo(400);
+        assertThat(stale.body()).contains("stale");
+    }
+
+    @Test
     void restErrorsAreJson() throws Exception {
         assertThat(raw("GET /api/v1/health HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer " + key + "\r\n\r\n"))
                 .startsWith("HTTP/1.1 403 ");
