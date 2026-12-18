@@ -2,6 +2,8 @@
 
 lexikant serves one Markdown wiki over MCP and REST on one HTTP port, read-only: pages, typed links, ontology findings and BM25 full-text search.
 
+The [scaling plan](docs/scaling-plan.md) describes proposed changes and qualification tests for wikis up to 10 GB.
+
 ## Build
 
 Needs JDK 21 or newer and Maven.
